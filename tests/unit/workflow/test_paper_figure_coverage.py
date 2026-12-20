@@ -6,7 +6,8 @@ import pytest
 from mathmodel_paper_studio.agents.preflight import Provider
 from mathmodel_paper_studio.domain.models import Stage
 from mathmodel_paper_studio.workflow.live_engine import (
-    _input_figure_plan, _validate_generated_figure_count,
+    _input_figure_plan, _required_result_figure_output_names,
+    _validate_generated_figure_count,
     LiveWorkflowEngine,
 )
 from mathmodel_paper_studio.workflow.stages import StageStatus
@@ -92,6 +93,81 @@ def test_generated_code_accepts_required_standalone_figure_count():
         {'outputs': outputs}, 3,
         required_names=('input-series-001.png', 'input-series-002.png', 'input-series-003.png'),
     )
+
+
+def test_wide_result_table_requires_a_chart_even_when_column_names_are_opaque():
+    columns = [f'field_{index}' for index in range(1, 9)]
+    outputs = [{'name': 'wide-results.csv', 'kind': 'table',
+                'columns': columns, 'rows': 120}]
+
+    assert _required_result_figure_output_names(outputs, planned_input_figure_count=0) == (
+        'result-table-001.png',
+    )
+
+
+def test_result_chart_budget_supports_profile_figures_tables_and_charts_together():
+    outputs = [
+        {'name': f'results-{index:02d}.csv', 'kind': 'table',
+         'columns': [f'field_{column}' for column in range(1, 9)], 'rows': 120}
+        for index in range(1, 13)
+    ]
+
+    required = _required_result_figure_output_names(outputs, planned_input_figure_count=12)
+
+    assert len(required) == 12
+    assert required[0] == 'result-table-001.png'
+    assert required[-1] == 'result-table-012.png'
+
+
+def test_wide_table_chart_budget_rejects_plans_that_cannot_chart_every_wide_table():
+    outputs = [
+        {'name': f'results-{index:02d}.csv', 'kind': 'table',
+         'columns': [f'field_{column}' for column in range(1, 9)], 'rows': 120}
+        for index in range(1, 25)
+    ]
+
+    with pytest.raises(ValueError, match='每个宽数据表都需要独立图表'):
+        _required_result_figure_output_names(outputs, planned_input_figure_count=12)
+
+
+def test_wide_table_chart_budget_respects_the_twelve_result_figure_limit():
+    outputs = [
+        {'name': f'results-{index:02d}.csv', 'kind': 'table',
+         'columns': [f'field_{column}' for column in range(1, 9)], 'rows': 120}
+        for index in range(1, 14)
+    ]
+
+    with pytest.raises(ValueError, match='每个宽数据表都需要独立图表'):
+        _required_result_figure_output_names(outputs, planned_input_figure_count=0)
+
+
+def test_wide_table_gets_the_last_chart_slot_before_numeric_narrow_tables():
+    outputs = [
+        {'name': f'narrow-{index:02d}.csv', 'kind': 'table',
+         'columns': ['time', 'value'], 'rows': 120}
+        for index in range(1, 23)
+    ]
+    outputs.append({'name': 'wide-results.csv', 'kind': 'table',
+                    'columns': [f'field_{index}' for index in range(1, 9)], 'rows': 120})
+
+    assert _required_result_figure_output_names(outputs, planned_input_figure_count=12) == (
+        'result-table-023.png',
+    )
+
+
+def test_calculation_plan_uses_the_shared_bounded_output_limit():
+    outputs = [
+        {'name': f'result-{index:02d}.csv', 'kind': 'table',
+         'columns': ['metric', 'value'], 'rows': 1}
+        for index in range(36)
+    ]
+
+    assert len(LiveWorkflowEngine._specifications(outputs, attempt=0)) == 36
+    with pytest.raises(ValueError, match='计算产物'):
+        LiveWorkflowEngine._specifications([*outputs, {
+            'name': 'result-over-limit.csv', 'kind': 'table',
+            'columns': ['metric', 'value'], 'rows': 1,
+        }], attempt=0)
 
 
 def test_generated_code_rejects_arbitrary_pngs_for_planned_observation_series():

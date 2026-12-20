@@ -17,8 +17,8 @@ class ProviderClientRegistry:
                 provider = Provider(provider_value)
             except (TypeError, ValueError):
                 raise ValueError('服务商客户端映射包含未知服务商。') from None
-            if provider not in (Provider.CODEX, Provider.DEEPSEEK):
-                raise ValueError('当前应用仅接入 Codex 与 DeepSeek。')
+            if provider not in (Provider.CODEX, Provider.DEEPSEEK, Provider.AGY):
+                raise ValueError('当前应用仅接入 Codex、DeepSeek 与 AGY。')
             if provider in normalized or client is None:
                 raise ValueError('服务商客户端重复或为空。')
             normalized[provider] = client

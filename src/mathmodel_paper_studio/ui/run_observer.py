@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from mathmodel_paper_studio.domain.models import identifier
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog
 from mathmodel_paper_studio.workflow.progress import RunProgressEvent
 
 
@@ -84,6 +85,7 @@ class RunObserverDialog(QDialog):
         self.follow_checkbox.toggled.connect(self._follow_changed)
         self.copy_button.clicked.connect(self._copy_text)
         self.clear_button.clicked.connect(self.clear_view)
+        apply_harmony_dialog(self)
 
     @property
     def run_id(self):

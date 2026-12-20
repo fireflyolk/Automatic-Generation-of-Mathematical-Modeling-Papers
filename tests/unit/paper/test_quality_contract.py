@@ -51,6 +51,29 @@ def test_problem_result_evidence_links_are_carried_to_the_quality_manifest():
     )
 
 
+def test_legacy_decompositions_group_many_steps_into_their_numbered_questions():
+    shared = ['参数核验', '确定几何边界', '建立时间线', '灵敏度与稳健性分析']
+    first = ['问题1静态优化', '问题 1：明确候选范围', '第一问结果校验']
+    second = ['问题2动态建造', '问题二：求解算法', '第 2 问 确认波次', '问题2核验预算']
+    third = ['问题3评价指标', '问题三设计改动', '第3问 正式比较']
+    scopes = problem_scopes({'subproblems': shared + first + second + third})
+
+    assert [scope['heading'] for scope in scopes] == ['问题一', '问题二', '问题三']
+    assert [scope['description'].splitlines() for scope in scopes] == [first, second, third]
+
+
+def test_single_digit_heading_does_not_match_two_digit_question():
+    scopes = problem_scopes({'subproblems': [f'问题{index}：内容' for index in range(1, 12)]})
+    sections = [{
+        'section_key': 'results',
+        'subsections': [dict(title=scope['heading'] + '：结果',
+                             paragraphs=['说明方法和结果。' * 20, '说明适用条件。' * 20],
+                             evidence_ids=['ev_results'])
+                        for scope in scopes],
+    }]
+    validate_problem_coverage(sections, batch_problem_coverage('results', scopes))
+
+
 def test_batch_problem_coverage_requires_substantive_per_question_subsections():
     scopes = problem_scopes({'subproblems': ['估计蒸发速率', '规划干燥曲线']})
     requirement = batch_problem_coverage('results', scopes)

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import BodyLabel, CardWidget, FluentIcon, PrimaryPushButton, PushButton, SubtitleLabel
 
 from mathmodel_paper_studio.agents.preflight import Provider, ProviderStatus
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_VERSION
 from mathmodel_paper_studio.agents.deepseek_model_preferences import (
     DEFAULT_DEEPSEEK_EFFORT,
     DEFAULT_DEEPSEEK_MODEL,
@@ -18,12 +19,13 @@ from mathmodel_paper_studio.agents.deepseek_model_preferences import (
 )
 from mathmodel_paper_studio.bootstrap.paths import validate_managed_path
 from mathmodel_paper_studio.domain.models import Stage
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog
 from mathmodel_paper_studio.security.path_guard import selected_path
 from mathmodel_paper_studio.security.scope_manifest import EXTERNAL_PROCESSING_NOTICE
 from mathmodel_paper_studio.paper.standards import get_default_paper_standard
 
 _PROVIDER_LABELS = {
-    Provider.CODEX: 'Codex', Provider.DEEPSEEK: 'DeepSeek API',
+    Provider.CODEX: 'Codex', Provider.DEEPSEEK: 'DeepSeek API', Provider.AGY: 'Antigravity (AGY)',
 }
 
 
@@ -108,6 +110,13 @@ class RunReviewModel:
                 and caps.credential_inheritance == 'process_memory_only'
                 and caps.tool_profile == 'api_no_tools'
             )
+        if status.provider is Provider.AGY:
+            return bool(
+                status.available and status.evidence_verified and caps.streaming and caps.cancellation
+                and caps.filesystem_confinement and caps.network_behavior == 'provider_transport_only'
+                and caps.credential_inheritance == 'cli_native_only'
+                and caps.tool_profile == 'text_only_no_environment'
+            )
         if status.provider is not Provider.CODEX:
             return False
         return bool(
@@ -115,7 +124,7 @@ class RunReviewModel:
             and caps.filesystem_confinement and caps.network_behavior == 'provider_transport_only'
             and caps.credential_inheritance == 'cli_native_only'
             and caps.tool_profile == 'text_only_no_environment'
-            and status.version == '0.159.3'
+            and status.version == CODEX_CLI_VERSION
         )
 
     @property
@@ -142,6 +151,8 @@ class RunReviewModel:
             provider_state = '本机 API Key 已检测；远端连接与额度将在授权后的首次请求时确认。'
         elif self.provider_ready and status.provider is Provider.CODEX:
             provider_state = '本机无执行环境策略已验证；正式运行仍会再次检查文件范围。'
+        elif self.provider_ready and status.provider is Provider.AGY:
+            provider_state = '本机 Antigravity (AGY) CLI 已检测到；正式运行仍会再次校验文件范围。'
         else:
             provider_state = '本次可信预检通过' if self.provider_ready else (status.message or '本次预检未通过')
         standard = get_default_paper_standard()
@@ -190,6 +201,13 @@ class RunReviewModel:
                 '应用会将导入文本中的 @ 转为全角，避免触发显式本机 Skill 名称；Codex 仍可能内部检查本机 Skill 清单，不宣称已禁用所有主机文件读取。',
                 'Codex CLI 还可能向所选服务发送附带的账号设置请求；这类请求由 CLI 服务处理，不属于项目文本内容。',
             ]
+        elif status.provider is Provider.AGY:
+            lines[2:2] = [
+                f'CLI 路径与版本：{status.executable or "agy"} / {status.version or "未确认"}',
+                '外发数据类别：同意后，题目文本、所选文件提取出的文本摘要及阶段结果会通过本机 agy CLI 发送；不会以文件附件上传。',
+                '运行参数与隔离：使用 --disable-slash-commands --sandbox --input-format stream-json，工作目录固定在 F: 临时空目录，并附加纯文本指令约束。',
+                'Antigravity (AGY) CLI 本身不是 Windows 操作系统级进程沙箱；它由当前 Windows 用户运行，使用本机 AGY 登录凭据。',
+            ]
         if self.docx_data_files:
             lines.append('DOCX 数据处理：会提取正文段落和表格文本，作为未信任文本发送给所选 Agent；DOCX 不作为附件上传。')
         if self.docx_template_files:
@@ -217,6 +235,8 @@ class RunReviewModel:
             lines.append(self.external_processing_notice)
         if status.provider is Provider.CODEX:
             lines.append('服务商说明：Codex 请求使用本机 CLI 登录的账户和对应服务商。')
+        elif status.provider is Provider.AGY:
+            lines.append('服务商说明：AGY 请求使用本机 Antigravity CLI 登录的账户和对应服务。')
         return '\n'.join(lines)
 
 
@@ -310,6 +330,7 @@ class RunReviewDialog(QDialog):
         self.setTabOrder(self.edit_scope_button, self.change_agent_button)
         self.setTabOrder(self.change_agent_button, self.cancel_button)
         self.setTabOrder(self.cancel_button, self.start_button)
+        apply_harmony_dialog(self)
 
     def _edit_scope(self):
         self.edit_scope_requested.emit()

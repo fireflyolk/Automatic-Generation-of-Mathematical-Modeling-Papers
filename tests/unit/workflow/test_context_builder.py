@@ -91,6 +91,15 @@ class ContextBuilderTests(unittest.TestCase):
         self.assertEqual(1, docx_profile['table_count'])
         self.assertNotIn('template1', {item.source_id for item in profile.inputs})
 
+    def test_problem_only_is_valid_for_data_profile_and_calculation(self):
+        builder = ContextBuilder(self.project, self.run, self.project_root, self.sources,
+                                 selected_source_ids=('problem1',))
+        profile = builder.build(Stage.DATA_PROFILE)
+        self.assertEqual((), profile.inputs)
+        calculation = builder.build(Stage.CALCULATION)
+        self.assertEqual((), calculation.inputs)
+        self.assertEqual(self.problem, calculation.authorized_problem)
+
     def test_xlsx_data_profile_reuses_the_imported_worksheet_selection(self):
         from openpyxl import Workbook
 

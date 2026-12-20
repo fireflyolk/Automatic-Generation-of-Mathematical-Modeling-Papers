@@ -9,11 +9,14 @@ from enum import Enum
 import json
 from types import MappingProxyType
 
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_VERSION
+
 
 class Provider(str, Enum):
     CODEX = "codex"
     CLAUDE = "claude"
     DEEPSEEK = "deepseek"
+    AGY = "agy"
 
 
 class UnavailableReason(str, Enum):
@@ -36,7 +39,7 @@ class UnavailableReason(str, Enum):
 
 # Exact observed protocol candidates; these are NOT approved live runtimes.
 SUPPORTED_VERSIONS = MappingProxyType({
-    Provider.CODEX: ("0.159.3",),
+    Provider.CODEX: (CODEX_CLI_VERSION,),
     Provider.CLAUDE: ("2.1.291",),
 })
 
@@ -161,6 +164,13 @@ def assess_provider(provider: Provider, *, executable: str | None, version: str 
             provider, None, None, False, reason, _MESSAGES[reason],
             AdapterCapabilities(), False,
         )
+    if provider is Provider.AGY:
+        return ProviderStatus(
+            provider, executable, version, False,
+            UnavailableReason.CAPABILITIES_UNVERIFIED,
+            "AGY 尚未完成本机 CLI 检测；模型请求未发起。",
+            AdapterCapabilities(), False,
+        )
     caps = AdapterCapabilities()
     reason = None
     if not executable:
@@ -194,7 +204,7 @@ def observed_provider_statuses() -> tuple[ProviderStatus, ...]:
     DeepSeek readiness comes only from its local-only API client probe.
     """
     codex = assess_provider(
-        Provider.CODEX, executable="codex", version="0.159.3", authenticated=True,
+        Provider.CODEX, executable="codex", version=CODEX_CLI_VERSION, authenticated=True,
         capability_report=None,
     )
     deepseek = ProviderStatus(

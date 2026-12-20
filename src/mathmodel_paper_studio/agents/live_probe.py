@@ -16,6 +16,7 @@ import threading
 import time
 
 from mathmodel_paper_studio.agents.preflight import AdapterCapabilities, Provider, ProviderStatus, UnavailableReason
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_SHA256, CODEX_CLI_VERSION
 from mathmodel_paper_studio.agents.providers.codex_cli import (
     codex_launch_arguments, codex_connection_canary_passed,
 )
@@ -24,9 +25,9 @@ from mathmodel_paper_studio.agents.windows_job import NativeJobProcess, NativePr
 from mathmodel_paper_studio.bootstrap.paths import AppPaths, validate_managed_path
 from mathmodel_paper_studio.security.path_guard import executable_digest, native_executable
 
-DEFAULT_INSTALLATION_ROOT = Path(r'F:\MathModelPaperStudio\downloads\mathmodel-paper-studio-live-cli-20261016')
+DEFAULT_INSTALLATION_ROOT = Path(r'F:\MathModelPaperStudio\runtime\live-cli')
 _PINS = {
-    Provider.CODEX: ('0.159.3', '57e1bdab42c0559a74558ca17e85d5c7893caa5f1e582f67e9ddd6d97fa705a7'),
+    Provider.CODEX: (CODEX_CLI_VERSION, CODEX_CLI_SHA256),
     Provider.CLAUDE: ('2.1.291', '70052a17e06561a4563597f79570e81ccc0772474c3c6ac522aa5ccc71773013'),
 }
 _SEAL = object()

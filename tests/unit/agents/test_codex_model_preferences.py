@@ -72,4 +72,4 @@ def test_corrupt_or_invalid_preference_raises_and_preserves_original_file(raw):
 
 def test_app_paths_reject_non_f_storage_before_preference_store_can_write():
     with pytest.raises(PathPolicyError):
-        AppPaths(Path(r'C:\Codex另一个工作的地方\app-data'))
+        AppPaths(Path(r'C:\MathModelPaperStudio\app-data'))

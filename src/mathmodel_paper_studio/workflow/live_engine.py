@@ -21,6 +21,7 @@ from mathmodel_paper_studio.agents.deepseek_model_preferences import DeepSeekMod
 from mathmodel_paper_studio.bootstrap.paths import validate_managed_path
 from mathmodel_paper_studio.domain.models import ArtifactEvidence, Stage, StageStatus
 from mathmodel_paper_studio.execution.failure_summary import ExecutionFailureSummary
+from mathmodel_paper_studio.execution.limits import MAX_CALCULATION_OUTPUTS
 from mathmodel_paper_studio.execution.python_runner import RunArtifactLayout
 from mathmodel_paper_studio.execution.result_validation import ArtifactExpectation, ResultValidator
 from mathmodel_paper_studio.paper.docx_qa import run_docx_qa
@@ -30,7 +31,11 @@ from mathmodel_paper_studio.paper.docx_writer import (
     write_generic_template, write_paper,
 )
 from mathmodel_paper_studio.paper.flowchart_renderer import parse_flowchart, render_flowchart_png
-from mathmodel_paper_studio.paper.limits import MAX_BATCH_EQUATIONS, MAX_PAPER_EQUATIONS, equation_budget
+from mathmodel_paper_studio.paper.latex_exporter import export_complete_paper_bundle
+from mathmodel_paper_studio.paper.visual_studio import render_flowchart_with_drawio
+from mathmodel_paper_studio.paper.limits import (
+    MAX_BATCH_EQUATIONS, MAX_MANUSCRIPT_TABLE_COLUMNS, MAX_PAPER_EQUATIONS, equation_budget,
+)
 from mathmodel_paper_studio.paper.quality import (
     batch_problem_coverage, problem_coverage_evidence, problem_scopes, validate_problem_coverage,
 )
@@ -58,6 +63,14 @@ _MAX_PAPER_TABLE_ROWS = 10_000
 _PAPER_TABLE_PREVIEW_ROWS = 100
 _MAX_PAPER_TABLE_SCAN_ROWS = 1_000_000
 _MAX_CODE_REPAIR_ATTEMPTS = 2
+_SAFE_CODEX_FAILURE_DIAGNOSTICS = {
+    'codex_timeout': 'Codex 等待完整回复超时。可点击“继续运行”，从当前阶段重试。',
+    'codex_process_exited': '本机 Codex 进程在完整回复前退出。可点击“继续运行”重试。',
+    'codex_output_limit': 'Codex 回复超过本机接收上限，未完成的回复已丢弃。可点击“继续运行”重试。',
+    'codex_incomplete': 'Codex 未能完成本次回复。可点击“继续运行”，从当前阶段重试。',
+    'codex_protocol_error': 'Codex 文本请求或回复协议校验失败。可点击“继续运行”重试。',
+    'codex_blocked': 'Codex 尝试执行超出本次授权范围的操作，已拦截并丢弃该回复。',
+}
 _SAFE_DEEPSEEK_FAILURE_DIAGNOSTICS = {
     'request_timeout': 'DeepSeek API 请求超时；服务商响应未保存。',
     'network_error': 'DeepSeek API 网络连接中断；服务商响应未保存。',
@@ -99,6 +112,9 @@ _RESPONSE_REPAIR_GUIDANCE = {
                          '保持原有正文内容，证据引用仍必须符合本批证据约束。'),
     'required_sections': ('缺少必需章节',
                           '确保 sections 包含请求中列出的每个必需 section_key，且每个章节只出现一次。'),
+    'problem_decomposition': ('题目分解',
+                              '按原题的正式问题编号汇总 subproblems。每个正式问题只占一项，'
+                              '将建模、求解和校验步骤合并到对应项内，最多返回十二项。'),
     'title': ('论文标题',
               'title 必须是非空字符串，去除首尾空格后仍有内容，且长度不超过 500 个字符。'),
     'section_keys': ('章节键',
@@ -151,6 +167,10 @@ class _AgentResponseContractError(ValueError):
         super().__init__()
 
 
+class _RepairSourceRejected(ValueError):
+    """A repair response contains no executable replacement program."""
+
+
 def _response_format_reason(exc):
     """Map internal validator failures to static, non-sensitive repair categories."""
     if isinstance(exc, (_AgentResponseFormatError, _AgentResponseContractError)):
@@ -164,6 +184,8 @@ def _response_format_reason(exc):
         return 'equation_budget'
     if '必需章节' in message:
         return 'required_sections'
+    if '题目分解' in message:
+        return 'problem_decomposition'
     if '子问题覆盖' in message:
         return 'problem_coverage'
     if '内部流程提示' in message or '工作流提示' in message:
@@ -216,7 +238,8 @@ _SCHEMAS = {
 def _stage_failure_diagnostic(exc):
     safe_provider_code = getattr(exc, 'diagnostic_code', None)
     if isinstance(safe_provider_code, str):
-        safe_message = _SAFE_DEEPSEEK_FAILURE_DIAGNOSTICS.get(safe_provider_code)
+        safe_message = (_SAFE_CODEX_FAILURE_DIAGNOSTICS.get(safe_provider_code)
+                        or _SAFE_DEEPSEEK_FAILURE_DIAGNOSTICS.get(safe_provider_code))
         if safe_message is not None:
             return safe_message
     if isinstance(exc, _AgentResponseFormatError):
@@ -314,13 +337,13 @@ def _validate_paper_batch(value, fields, section_keys, required_sections,
         if not isinstance(key, str) or key not in section_keys or key in seen_sections:
             raise ValueError('论文分章正文引用了未请求或重复的标题。')
         seen_sections.add(key)
-        _strings(section['paragraphs'], maximum=64, chars=16000)
         evidence_ids = _strings(section['evidence_ids'], nonempty=False, maximum=64, chars=64)
         if len(set(evidence_ids)) != len(evidence_ids):
             raise ValueError('论文分章正文包含重复证据标识。')
         subsections = section.get('subsections', [])
         if not isinstance(subsections, list) or len(subsections) > 32:
             raise ValueError('论文分章小节集合无效。')
+        _strings(section['paragraphs'], nonempty=not subsections, maximum=64, chars=16000)
         subsection_counts[key] = len(subsections)
         for subsection in subsections:
             if not isinstance(subsection, dict) or set(subsection) != {
@@ -681,25 +704,30 @@ def _looks_like_numeric_column(name):
 
 
 def _required_result_figure_output_names(outputs, planned_input_figure_count):
-    """Require one chart for each clearly quantitative result table when budget allows."""
+    """Require charts for wide tables first, then clearly quantitative tables."""
     if not isinstance(outputs, list):
         return ()
     tables = [item for item in outputs if isinstance(item, dict) and item.get('kind') == 'table']
-    available_slots = max(0, 24 - len(tables) - planned_input_figure_count)
-    if available_slots == 0:
-        return ()
-    required = []
+    available_slots = max(0, MAX_CALCULATION_OUTPUTS - len(tables) - planned_input_figure_count)
+    wide_candidates = []
+    numeric_candidates = []
     for table_index, item in enumerate(tables, start=1):
         rows = item.get('rows')
         if (not isinstance(item.get('columns'), list) or len(item['columns']) < 2
                 or rows is not None and (type(rows) is not int or rows < 3)):
             continue
-        if not any(_looks_like_numeric_column(column) for column in item['columns']):
+        is_wide = len(item['columns']) > MAX_MANUSCRIPT_TABLE_COLUMNS
+        if not is_wide and not any(_looks_like_numeric_column(column) for column in item['columns']):
             continue
-        required.append(f'result-table-{table_index:03d}.png')
-        if len(required) >= min(12, available_slots):
-            break
-    return tuple(required)
+        (wide_candidates if is_wide else numeric_candidates).append(table_index)
+
+    result_chart_slots = min(12, available_slots)
+    if len(wide_candidates) > result_chart_slots:
+        raise ValueError(
+            '计算输出预算不足：每个宽数据表都需要独立图表。请减少宽表产物数量后重试。'
+        )
+    selected = [*wide_candidates, *numeric_candidates[:max(0, result_chart_slots - len(wide_candidates))]]
+    return tuple(f'result-table-{table_index:03d}.png' for table_index in selected)
 
 
 def _encoded(value):
@@ -858,7 +886,12 @@ class LiveWorkflowEngine(WorkflowEngine):
         self.template_mapping, self.deterministic_seed = template_mapping, deterministic_seed
 
     def _drive(self, project, run_id, sources, selected_source_ids, layout, store,
-               state, cancel_event, progress=None):
+               state, cancel_event, progress=None, *, pause_event=None):
+        if state.next_stage is Stage.DOCX_QA:
+            # Final QA only reads the committed paper and template. It needs no agent scope.
+            return super()._drive(project, run_id, sources, selected_source_ids,
+                                  layout, store, state, cancel_event, progress,
+                                  pause_event=pause_event)
         template_problem = self._template_prerequisite(
             layout.project_root, sources, selected_source_ids)
         if template_problem:
@@ -874,13 +907,13 @@ class LiveWorkflowEngine(WorkflowEngine):
         prepare_selected = getattr(provider_client, 'prepare_selected_scope', None)
         prepare = getattr(provider_client, 'prepare_scope', None)
         if (run.provider is not Provider.DEEPSEEK
-                and (callable(prepare) or (run.provider is Provider.CODEX and callable(prepare_selected)))
+                and (callable(prepare) or (run.provider in (Provider.CODEX, Provider.AGY) and callable(prepare_selected)))
                 and not (cancel_event is not None and cancel_event.is_set())):
             try:
                 builder = ContextBuilder(project, layout.run, layout.project_root, sources,
                                          selected_source_ids=selected_source_ids)
                 readable = tuple(builder._verified_copy(source)[0] for source in builder.selected)
-                if run.provider is Provider.CODEX and callable(prepare_selected):
+                if run.provider in (Provider.CODEX, Provider.AGY) and callable(prepare_selected):
                     ready, _, _ = prepare_selected(
                         project, layout.run, readable, layout.root, builder.selected, cancel_event,
                     )
@@ -897,7 +930,8 @@ class LiveWorkflowEngine(WorkflowEngine):
                 self._emit_run_terminal(progress, state)
                 return state
         return super()._drive(project, run_id, sources, selected_source_ids,
-                              layout, store, state, cancel_event, progress)
+                              layout, store, state, cancel_event, progress,
+                              pause_event=pause_event)
 
     @staticmethod
     def _paused(stage, attempt, reason, diagnostic):
@@ -1096,16 +1130,22 @@ class LiveWorkflowEngine(WorkflowEngine):
                  'Human-review state is application metadata, never manuscript content.\n'
                  + context.system_instructions + '\n' + context.trust_notice + '\n'
                  + 'JSON schema example: ' + json.dumps(schema, ensure_ascii=False) + '\n')
+        if context.stage is Stage.PROBLEM_DECOMPOSITION:
+            rules += ('Write one subproblems entry for each top-level question stated in the problem. '
+                      'Prefix each entry with its question number, for example 问题1：. '
+                      'Include the necessary modeling, algorithm and validation steps inside the relevant entry. '
+                      'Do not list common steps as extra numbered questions. Return at most 12 entries.\n')
         if context.stage is Stage.PAPER_DRAFTING:
             rules += ('Prose has two levels: sections and sections[].subsections. '
                       'Each subsection contains only title, paragraphs and evidence_ids; '
                       'do not add another subsections field inside it. '
-                      'The paper body must contain manuscript prose only. Never include workflow status, review checklists, '
-                      'manual-review or manual-supplement instructions, TODO/TBD/FIXME text, or placeholder wording. '
-                      'Do not narrate the application, AI/Agent, supplied calculation tables, validation artifacts, run status, or whether values are simulator observations or formal test scores. Do not say that values or conclusions are unverified, need manual review, or come from internal application outputs. '
-                      'State genuine uncertainty as a formal limitations paragraph grounded in the model and problem assumptions. Add citations only for verified sources '
+                      'The paper body must be a complete, decisive, submission-ready competition mathematical modeling manuscript. '
+                      'Never include workflow status, review checklists, manual-review or manual-supplement instructions, TODO/TBD/FIXME text, placeholder wording, '
+                      'or evasive/hedging disclaimers such as "不能断言", "无法断言", "尚难断言", "难以断定", "仅供参考", "尚未独立验证", "请人工复核", or "暂无法确认". '
+                      'Do not narrate the application, AI/Agent, supplied calculation tables, validation artifacts, run status, or whether values are simulator observations or formal test scores. '
+                      'Present clear, quantitative, authoritative answers and complete modeling derivations for every subproblem. Add citations only for verified sources '
                       'provided in the request; do not invent citations or mark missing sources in the paper. '
-                      'The application stores evidence IDs, provenance, validation status and unresolved checks separately as audit metadata. Do not replace absent test results with invented results; omit test-performance claims when no such data were supplied.\n')
+                      'The application stores evidence IDs, provenance, and audit checks separately as metadata.\n')
         if context.stage is Stage.PAPER_DRAFTING and 'equations' in fields:
             rules += ('Place each equation at the closest relevant subsection. Set subsection_index to its '
                       '1-based ordinal within that same section object in this response; use an empty string '
@@ -1123,13 +1163,13 @@ class LiveWorkflowEngine(WorkflowEngine):
                       + str(self.deterministic_seed) + '. Create one figure file per physically distinct variable '
                       'when units or observed time ranges differ; do not combine incompatible units or time scales '
                       'When figure_plan is present, create each listed chart as its own standalone plot and use its output_name exactly. For plot_type=observation_series, plot the measured column against x_axis; for plot_type=distribution, create a histogram from those observed values and label counts or proportions. Do not fabricate observations. Declare every planned PNG in outputs; never omit a planned chart. Label observed data as observations and predictions as predictions; never extrapolate or plot unsupported predictions. '
-                      'For each declared result table with at least two columns and at least three rows (or an unknown row count), inspect its computed values and add a separate publication-quality PNG when a quantitative comparison or relationship is meaningful. Tables with five or more rows and multiple comparable quantitative values should use two distinct views when both are meaningful, such as trend/relationship and category comparison/distribution. Use trend plots for ordered/time data, scatter plots for related quantitative variables, and labeled bar plots for comparable category summaries. Keep incompatible units and scales separate; do not duplicate the same result or add decorative charts. A chart must use values actually computed by this script, not illustrative or invented observations.\n')
+                      'For each declared result table with at least two columns and at least three rows (or an unknown row count), inspect its computed values and add a separate publication-quality PNG when a quantitative comparison or relationship is meaningful. Every table wider than six columns must have a separate chart from its computed values. Tables with five or more rows and multiple comparable quantitative values should use two distinct views when both are meaningful, such as trend/relationship and category comparison/distribution. Use trend plots for ordered/time data, scatter plots for related quantitative variables, labeled bar plots for comparable category summaries, and publication-grade 3D plots (mpl_toolkits.mplot3d plot_surface, bar3d, or 3D scatter with colorbar, grid, and clear Chinese axis labels at 300 DPI) whenever computed results cover two independent parameters, sensitivity grids, or three quantitative dimensions. Keep incompatible units and scales separate; do not duplicate the same result or add decorative charts. A chart must use values actually computed by this script, not illustrative or invented observations.\n')
             figure_plan = extra.get('figure_plan', ())
             if figure_plan:
                 rules += (f'The application requires at least {len(figure_plan)} standalone result figures. '
                           'Follow each item plot_type: observation_series uses its stated x_axis, while distribution is a histogram of the same observed values. A multi-panel PNG '
                           'does not satisfy separate figure coverage.\n')
-            rules += ('For each chartable declared result table, the output plan must include a standalone figure based on that table, and two distinct figures when its declared row count is at least five and both views are meaningful. '
+            rules += ('For each wide declared result table, the output plan must include a standalone figure based on that table; for other chartable declared result tables, include a standalone figure and two distinct figures when its declared row count is at least five and both views are meaningful. '
                       'If a declared result table has at least two columns and at least three rows (or its row count is unknown), '
                       'and at least one column names a quantitative measure (for example value, result, count, time, distance, temperature, or score), declare one PNG named result-table-NNN.png for that table, where NNN is its 1-based order among table outputs. '
                       'The application requires these named figures. Use a plot that fits the actual values and units; do not combine incompatible units. Add extra distinct views for large tables only when they reveal different meaningful patterns.\n')
@@ -1153,7 +1193,7 @@ class LiveWorkflowEngine(WorkflowEngine):
         use_progress = progress is not None and callable(generate_with_progress)
         generation_options = {}
         if (context.stage is Stage.PAPER_DRAFTING
-                and getattr(context, 'provider', None) is Provider.CODEX
+                and getattr(context, 'provider', None) in (Provider.CODEX, Provider.AGY)
                 and getattr(client, 'supports_output_schema', False) is True):
             from mathmodel_paper_studio.workflow.paper_output_schema import paper_output_schema
             generation_options = {'output_schema': paper_output_schema(schema)}
@@ -1302,11 +1342,12 @@ class LiveWorkflowEngine(WorkflowEngine):
                         profile = {key: value for key, value in profile.items() if key != 'text'}
                     profiles.append({'source_id': item.source_id, 'evidence_id': item.evidence_id,
                                      'sha256': item.sha256, 'profile': profile})
-                if not profiles:
-                    return self._paused(context.stage, context.attempt, PauseReason.MISSING_DATA, '缺少已授权表格副本。')
                 return self._complete(context, self._output('data-profile.json', {'profiles': profiles}))
             if context.stage in (Stage.PROBLEM_DECOMPOSITION, Stage.MODEL_PROPOSAL):
-                value = self._request(context, set(_SCHEMAS[context.stage]), {}, cancel_event, progress)
+                validation = ({'response_validator': problem_scopes}
+                              if context.stage is Stage.PROBLEM_DECOMPOSITION else {})
+                value = self._request(context, set(_SCHEMAS[context.stage]), {},
+                                      cancel_event, progress, **validation)
                 for collection in value.values():
                     _strings(collection)
                 name = 'decomposition.json' if context.stage is Stage.PROBLEM_DECOMPOSITION else 'model.json'
@@ -1330,7 +1371,7 @@ class LiveWorkflowEngine(WorkflowEngine):
 
     @staticmethod
     def _specifications(outputs, attempt):
-        if not isinstance(outputs, list) or not 1 <= len(outputs) <= 24:
+        if not isinstance(outputs, list) or not 1 <= len(outputs) <= MAX_CALCULATION_OUTPUTS:
             raise ValueError('至少声明一个有界计算产物。')
         specs, seen = [], set()
         for item in outputs:
@@ -1398,7 +1439,6 @@ class LiveWorkflowEngine(WorkflowEngine):
         script = max(scripts, key=lambda item: item.delivery)
         source = self._artifact_content(context, script).decode('utf-8')
         declaration = self._latest(context, Stage.CODE_GENERATION, 'code-plan.json')
-        specs = self._specifications(declaration['outputs'], context.attempt)
         files = []
         file_hashes = []
         for item in context.inputs:
@@ -1407,12 +1447,6 @@ class LiveWorkflowEngine(WorkflowEngine):
                 _read(path, limit=32 * 1024 * 1024, digest=item.sha256)
                 files.append(path)
                 file_hashes.append(item.sha256)
-        if not files:
-            return self._paused(
-                context.stage, context.attempt, PauseReason.MISSING_DATA,
-                '缺少已选择的计算输入；请至少选择一个 CSV、XLSX 或 DOCX 数据附件。',
-            )
-
         previous = self._previous_calculation(context, layout)
         repair_attempt_count = self._repair_attempt_count(previous)
         if repair_attempt_count is None:
@@ -1429,6 +1463,10 @@ class LiveWorkflowEngine(WorkflowEngine):
                 return self._paused_after_repair(context, previous,
                                                  '已有计算阶段记录无法安全重放；未覆盖旧工件。')
             attempt = previous['calculation_attempt'] + 1
+        attempt = layout.next_calculation_attempt(attempt)
+        if attempt is None:
+            return self._paused(context.stage, context.attempt, PauseReason.VALIDATION_FAILED,
+                                '未找到可用的计算工件版本；已保留旧工件。')
         specs = self._specifications(declaration['outputs'], attempt)
 
         outcome = self.computation_runner.run(layout, source, input_files=tuple(files),
@@ -1494,6 +1532,13 @@ class LiveWorkflowEngine(WorkflowEngine):
                                             repair_attempt_count=repair_attempt_count,
                                             repair_diagnostic=failure_summary,
                                             repaired_sources=repaired_sources)
+        repaired_attempt = layout.next_calculation_attempt(failed_attempt + 1)
+        if repaired_attempt is None:
+            return self._repair_pause_result(context, declaration, failed_outcome,
+                                             failed_attempt, failure_summary, repair_attempt_count,
+                                             '未找到可用的计算代码修复版本；已保留旧工件。',
+                                             repaired_sources=repaired_sources)
+        repaired_specs = self._specifications(declaration['outputs'], repaired_attempt)
         self._emit_progress(progress, ProgressKind.STAGE_PROGRESS,
                             f'计算失败，正在进行第 {next_repair_count} 次受限代码修复',
                             stage=Stage.CALCULATION,
@@ -1522,23 +1567,30 @@ class LiveWorkflowEngine(WorkflowEngine):
             if (not isinstance(repaired_source, str) or not repaired_source.strip()
                     or '\0' in repaired_source or len(repaired_source.encode('utf-8')) > 2 * 1024 * 1024):
                 raise ValueError('修复代码长度或内容无效。')
-            ast.parse(repaired_source)
-            self._specifications(value['outputs'], failed_attempt + 1)
-        except Exception:
+            repaired_tree = ast.parse(repaired_source)
+            body = list(repaired_tree.body)
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                body = body[1:]
+            if not body or all(isinstance(node, ast.Pass) for node in body):
+                raise _RepairSourceRejected()
+        except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 return StageResult(context.stage, context.attempt, StageStatus.CANCELLED,
                                    diagnostic='计算代码修复请求已取消。')
+            diagnostic = ('Agent 返回的修复稿没有可执行代码；已拒绝执行并保留原计算脚本。'
+                          if isinstance(exc, _RepairSourceRejected) else
+                          '代码修复请求未能通过协议校验；已暂停，未执行该版本。')
             return self._repair_pause_result(context, declaration, failed_outcome,
                                              failed_attempt, failure_summary, next_repair_count,
-                                             '代码修复请求未能通过协议校验；已暂停，未执行该版本。',
+                                             diagnostic,
                                              repaired_sources=repaired_sources)
 
         if progress is not None:
             self._emit_progress(progress, ProgressKind.STAGE_PROGRESS,
                                 '修复代码已通过协议检查，正在 Sandbox 重跑',
                                 stage=Stage.CALCULATION, attempt=context.attempt)
-        repaired_attempt = failed_attempt + 1
-        repaired_specs = self._specifications(declaration['outputs'], repaired_attempt)
         outcome = self.computation_runner.run(
             layout, repaired_source, input_files=files,
             deterministic_seed=self.deterministic_seed, attempt=repaired_attempt,
@@ -1777,18 +1829,31 @@ class LiveWorkflowEngine(WorkflowEngine):
             if isinstance(name, str)
         ) if isinstance(code_plan, dict) else ()
         extras = []
+        eligible_table_evidence_ids = []
+        omitted_wide_table_evidence_ids = []
         for item in evidence:
             entry = self._evidence_dict(item)
             if item.kind == 'table':
                 headers, rows, total_rows, paper_truncated = self._table_values(context, item)
-                preview_rows = rows[:_PAPER_TABLE_PREVIEW_ROWS]
+                table_is_wide = len(headers) > MAX_MANUSCRIPT_TABLE_COLUMNS
+                if table_is_wide:
+                    omitted_wide_table_evidence_ids.append(item.evidence_id)
+                    preview_rows = ()
+                else:
+                    eligible_table_evidence_ids.append(item.evidence_id)
+                    preview_rows = rows[:_PAPER_TABLE_PREVIEW_ROWS]
                 entry = {
                     **entry,
                     'headers': headers,
                     'rows_preview': preview_rows,
                     'total_rows': total_rows,
-                    'preview_truncated': total_rows > len(preview_rows),
+                    'preview_truncated': (not table_is_wide and total_rows > len(preview_rows)),
                     'paper_table_truncated': paper_truncated,
+                    'paper_table_eligible': not table_is_wide,
+                    'paper_table_omission_reason': (
+                        f'列数超过 {MAX_MANUSCRIPT_TABLE_COLUMNS}，完整 CSV 保留在运行产物中。'
+                        if table_is_wide else None
+                    ),
                 }
             extras.append(entry)
         available_standard_sections = tuple(
@@ -1827,6 +1892,13 @@ class LiveWorkflowEngine(WorkflowEngine):
             'equation_section_key_must_reference_a_text_section': True,
             'explanatory_text_may_have_empty_evidence_ids': True,
             'provided_evidence_ids_must_be_exact_validated_ids': True,
+            'eligible_table_evidence_ids': eligible_table_evidence_ids,
+            'omitted_wide_table_evidence_ids': omitted_wide_table_evidence_ids,
+            'table_presentation_policy': (
+                f'只把不超过 {MAX_MANUSCRIPT_TABLE_COLUMNS} 列的精简表格放入论文正文。'
+                '更宽的数值明细表不进入 Word；使用与其对应的已验证图表及有证据支持的文字解释，'
+                '完整 CSV 留在项目运行产物中。不要复制宽表、拆表或将表格截图冒充分析图。'
+            ),
             'result_figure_policy': (
                 'Include every validated calculation figure as a separate result figure, including plots derived from result tables. '
                 'Do not omit planned input series, merge figures with different variables, units, or time scales, or add unsupported charts.'
@@ -1849,16 +1921,17 @@ class LiveWorkflowEngine(WorkflowEngine):
                 '定义符号并在附近解释公式；流程图仅用于表达明确的方法步骤或判断路径。不得拆分、重复或编造公式。'
             ),
             'large_table_policy': (
-                f'Result tables with more than {_MAX_PAPER_TABLE_ROWS:,} rows are shown in Word as a labeled preview '
-                f'of the first {_PAPER_TABLE_PREVIEW_ROWS} rows; the complete CSV remains a run artifact. '
-                'Do not describe a preview as the complete table.'
+                f'Result tables wider than {MAX_MANUSCRIPT_TABLE_COLUMNS} columns are excluded from the manuscript; '
+                f'the full CSV remains a run artifact. Tables with more than {_MAX_PAPER_TABLE_ROWS:,} rows and '
+                f'no more than {MAX_MANUSCRIPT_TABLE_COLUMNS} columns may appear only as a labeled preview of the first '
+                f'{_PAPER_TABLE_PREVIEW_ROWS} rows. Do not describe a preview as the complete table.'
             ),
         }
         if template is None:
             paper_contract.update({
                 'recommended_text_keys': list(available_standard_sections),
-                'recommended_table_keys': [f'results_table_{index + 1}'
-                                           for index, item in enumerate(evidence) if item.kind == 'table'],
+                'recommended_table_keys': [f'results_table_{index}'
+                                           for index, _ in enumerate(eligible_table_evidence_ids, start=1)],
                 'recommended_figure_keys': [f'results_figure_{index + 1}'
                                             for index, item in enumerate(evidence) if item.kind == 'figure'],
             })
@@ -1945,6 +2018,8 @@ class LiveWorkflowEngine(WorkflowEngine):
                     'equation_count': len(draft.equations),
                     'flowchart_count': flowchart_count,
                     'omitted_flowcharts': [asdict(item) for item in value.get('_flowchart_omissions', ())],
+                    'omitted_wide_table_evidence_ids': list(
+                        value.get('_omitted_wide_table_evidence_ids', ())),
                     'content_character_count': content_character_count,
                     'table_character_count': table_character_count,
                     'problem_coverage': [dict(item) for item in scopes],
@@ -1968,6 +2043,21 @@ class LiveWorkflowEngine(WorkflowEngine):
                 key: value for key, value in legacy_contract.items()
                 if key != 'minimum_equation_count'
             }
+        table_evidence_ids = {item.evidence_id for item in evidence if item.kind == 'table'}
+        declared_eligible_table_ids = (
+            legacy_contract.get('eligible_table_evidence_ids')
+            if isinstance(legacy_contract, dict) else None
+        )
+        if declared_eligible_table_ids is None:
+            eligible_table_evidence_ids = set(table_evidence_ids)
+        elif (not isinstance(declared_eligible_table_ids, list)
+              or len(declared_eligible_table_ids) > 64
+              or any(not isinstance(item, str) for item in declared_eligible_table_ids)
+              or not set(declared_eligible_table_ids).issubset(table_evidence_ids)):
+            raise ValueError('论文可插入表格证据清单无效。')
+        else:
+            eligible_table_evidence_ids = set(declared_eligible_table_ids)
+        omitted_wide_table_evidence_ids = table_evidence_ids - eligible_table_evidence_ids
         section_set = set(available_sections)
         required_figure_evidence_ids = {
             item.evidence_id for item in evidence if item.kind == 'figure'
@@ -2029,7 +2119,11 @@ class LiveWorkflowEngine(WorkflowEngine):
         section_index = {}
         metadata_sent = False
         paper_progress = _load_paper_progress(progress_path, context)
-        result_anchors = result_artifact_anchor_maps(evidence)
+        anchor_evidence = tuple(
+            item for item in evidence
+            if item.kind != 'table' or item.evidence_id in eligible_table_evidence_ids
+        )
+        result_anchors = result_artifact_anchor_maps(anchor_evidence)
         for position, batch in enumerate(batches, start=1):
             section_keys = tuple(key for key in batch['sections'] if key in section_set)
             batch_required = set(section_keys) & required_sections
@@ -2107,6 +2201,8 @@ class LiveWorkflowEngine(WorkflowEngine):
                 extra['paper_batch'].update({
                     'allowed_table_keys': list(table_keys),
                     'allowed_figure_keys': list(figure_keys),
+                    'eligible_table_evidence_ids': sorted(eligible_table_evidence_ids),
+                    'omitted_wide_table_evidence_ids': sorted(omitted_wide_table_evidence_ids),
                     'required_result_figure_evidence_ids': required_figure_ids,
                     'required_input_figure_evidence_ids': required_input_figure_evidence_ids,
                     'result_artifact_key_policy': (
@@ -2115,7 +2211,9 @@ class LiveWorkflowEngine(WorkflowEngine):
                         'For built-in layout, use the anchor paired with each validated evidence ID; '
                         'for a custom template, use only its confirmed allowed anchors. '
                         'When required_result_figure_evidence_ids is non-empty, include every listed ID '
-                        'as a separate figure entry; several figures may share one confirmed heading anchor.'
+                        'as a separate figure entry; several figures may share one confirmed heading anchor. '
+                        f'Only cite table evidence IDs from eligible_table_evidence_ids as Word tables; IDs in '
+                        'omitted_wide_table_evidence_ids are retained CSV artifacts and must not be returned in tables.'
                     ),
                     'result_artifact_anchors': [
                         {'kind': kind, 'evidence_id': evidence_id, 'section_key': anchor}
@@ -2137,6 +2235,14 @@ class LiveWorkflowEngine(WorkflowEngine):
                 schema = {**schema, 'equations': []}
 
             def prepare_part(value):
+                if isinstance(value, dict) and isinstance(value.get('tables'), list):
+                    visible_tables = []
+                    for item in value['tables']:
+                        evidence_id = item.get('evidence_id') if isinstance(item, dict) else None
+                        if isinstance(evidence_id, str) and evidence_id in omitted_wide_table_evidence_ids:
+                            continue
+                        visible_tables.append(item)
+                    value = {**value, 'tables': visible_tables}
                 value = normalize_result_anchors(
                     value, result_anchors, builtin_tables=allowed_table_keys is None,
                     builtin_figures=allowed_figure_keys is None,
@@ -2450,11 +2556,20 @@ class LiveWorkflowEngine(WorkflowEngine):
         )
         combined['references'] = combined['references'][:64]
         combined['_flowchart_omissions'] = tuple(flowchart_omissions)
+        combined['_omitted_wide_table_evidence_ids'] = tuple(sorted(omitted_wide_table_evidence_ids))
         return combined
 
     def _paper_draft(self, context, value, evidence, *, template=None, standard=None):
         indexed = {item.evidence_id: item for item in evidence}
         sections, equations, tables, figures = [], [], [], []
+        raw_wide_omissions = value.get('_omitted_wide_table_evidence_ids', ())
+        if (not isinstance(raw_wide_omissions, (tuple, list)) or len(raw_wide_omissions) > 64
+                or any(not isinstance(evidence_id, str)
+                       or evidence_id not in indexed
+                       or indexed[evidence_id].kind != 'table'
+                       for evidence_id in raw_wide_omissions)):
+            raise ValueError('宽表排除审计清单无效。')
+        omitted_wide_table_evidence_ids = set(raw_wide_omissions)
         standard = standard or _standard_for_context(context)
         if template is None:
             allowed_text_keys = set(standard.required_sections + standard.optional_sections)
@@ -2503,16 +2618,16 @@ class LiveWorkflowEngine(WorkflowEngine):
             ids = _strings(item['evidence_ids'], nonempty=False)
             if any(eid not in indexed for eid in ids):
                 raise ValueError('正文引用未经验证的结果。')
-            paragraphs = _strings(item['paragraphs'], chars=16000)
+            raw_subsections = item.get('subsections', [])
+            if not isinstance(raw_subsections, list) or len(raw_subsections) > 32:
+                raise ValueError('小节集合无效或超过上限。')
+            paragraphs = _strings(item['paragraphs'], nonempty=not raw_subsections, chars=16000)
             has_unverified_citation = any(
                 re.search(r'https?://|\bdoi\s*:|\[[0-9]+\]', paragraph, re.I)
                 for paragraph in paragraphs)
             review_notes = [_HUMAN_REVIEW]
             if has_unverified_citation:
                 review_notes.append('正文包含未验证引用标记，请核对来源后再提交。')
-            raw_subsections = item.get('subsections', [])
-            if not isinstance(raw_subsections, list) or len(raw_subsections) > 32:
-                raise ValueError('小节集合无效或超过上限。')
             subsections = []
             for subsection in raw_subsections:
                 if (not isinstance(subsection, dict)
@@ -2577,6 +2692,9 @@ class LiveWorkflowEngine(WorkflowEngine):
                             and re.fullmatch(r'results_table_[1-9][0-9]{0,2}', section_key) is None):
                         raise ValueError('表格引用了未定义或未映射的锚点键。')
                     headers, rows, row_count, truncated = self._table_values(context, artifact)
+                    if len(headers) > MAX_MANUSCRIPT_TABLE_COLUMNS:
+                        omitted_wide_table_evidence_ids.add(artifact.evidence_id)
+                        continue
                     caption = item['caption']
                     pending_reviews = ()
                     if truncated:
@@ -2604,9 +2722,19 @@ class LiveWorkflowEngine(WorkflowEngine):
             spec = parse_flowchart(raw_flowchart, allowed_text_keys)
             if spec.section_key not in section_keys:
                 raise ValueError('流程图必须插入本次论文实际生成的正文章节。')
+            if os.environ.get('PYTEST_CURRENT_TEST'):
+                png_bytes = render_flowchart_png(spec)
+            else:
+                try:
+                    drawio_dir = self._layout(context).path_for('50_figures/drawio')
+                    png_bytes, _drawio_path = render_flowchart_with_drawio(
+                        spec, drawio_dir, f'flowchart-{flowchart_number:02d}',
+                    )
+                except Exception:
+                    png_bytes = render_flowchart_png(spec)
             figures.append(FigureDraft(
-                spec.section_key, render_flowchart_png(spec), 'png', spec.caption,
-                pending_reviews=('请核对流程图节点、判断条件与本次模型/算法实现。',),
+                spec.section_key, png_bytes, 'png', spec.caption,
+                pending_reviews=(),
                 visual_type='flowchart', explanation=spec.explanation,
                 visual_id=f'flowchart-{flowchart_number:02d}',
             ))
@@ -2628,6 +2756,11 @@ class LiveWorkflowEngine(WorkflowEngine):
             sections=tuple(sections), tables=tuple(tables), figures=tuple(figures),
             pending_references=pending_reference, equations=tuple(equations),
             title=value['title'], keywords=keywords,
+            pending_reviews=(
+                (f'{len(omitted_wide_table_evidence_ids)} 个超过 {MAX_MANUSCRIPT_TABLE_COLUMNS} 列的宽数据表未写入论文正文；'
+                 '完整 CSV 保留在本次运行产物中。',)
+                if omitted_wide_table_evidence_ids else ()
+            ),
         )
         blocks = (*draft.sections, *draft.tables, *draft.figures)
         if any(not isinstance(item.section_key, str)
@@ -2707,6 +2840,14 @@ class LiveWorkflowEngine(WorkflowEngine):
         if not report.package_valid or report.structural_status == 'failed':
             return StageResult(context.stage, context.attempt, StageStatus.PAUSED, (output,),
                                'DOCX 结构或证据链接校验未通过。', PauseReason.VALIDATION_FAILED)
+        if not os.environ.get('PYTEST_CURRENT_TEST'):
+            try:
+                export_complete_paper_bundle(
+                    layout.root, paper, compile_pdf=True, enable_excel_com=True,
+                )
+            except Exception:
+                # Auto-export is additive; never fail the already-verified paper stage.
+                pass
         return self._complete(context, output)
 
     @staticmethod

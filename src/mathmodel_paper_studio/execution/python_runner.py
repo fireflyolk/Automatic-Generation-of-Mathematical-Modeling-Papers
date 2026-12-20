@@ -156,6 +156,20 @@ class RunArtifactLayout:
     def figures_dir(self) -> Path:
         return self.root / '50_figures'
 
+    def calculation_paths(self, attempt: int) -> tuple[str, str, str, str]:
+        version = attempt + 1
+        script_name = 'generated.py' if attempt == 0 else f'generated-v{version:04d}.py'
+        return (f'30_src/{script_name}', f'40_results/execution-v{version:04d}.json',
+                f'40_results/calc-{version:04d}', f'50_figures/calc-{version:04d}')
+
+    def next_calculation_attempt(self, first_attempt: int) -> int | None:
+        # An interrupted attempt can leave a script, summary or either output directory.
+        for attempt in range(first_attempt, first_attempt + 1024):
+            if not any(self.path_for(relative).exists()
+                       for relative in self.calculation_paths(attempt)):
+                return attempt
+        return None
+
     def path_for(self, relative_path: str) -> Path:
         if not isinstance(relative_path, str):
             raise ValueError('运行工件路径必须为字符串。')
@@ -252,8 +266,7 @@ class PythonRunner:
             raise ValueError('生成脚本为空或超过源文件上限。')
 
         cancelled = cancel_event is not None and cancel_event.is_set()
-        summary_version = attempt + 1
-        summary_relative = f'40_results/execution-v{summary_version:04d}.json'
+        script_relative, summary_relative, _, _ = layout.calculation_paths(attempt)
         summary_path = layout.path_for(summary_relative)
         if summary_path.exists():
             raise FileExistsError('该运行已有执行记录，不能追加或覆盖。')
@@ -262,8 +275,7 @@ class PythonRunner:
         status = StageStatus.CANCELLED if cancelled else StageStatus.PAUSED
         reason = _CANCELLED_REASON if cancelled else _BLOCKED_REASON
         if not cancelled:
-            script_name = 'generated.py' if attempt == 0 else f'generated-v{summary_version:04d}.py'
-            script_path = layout.path_for(f'30_src/{script_name}')
+            script_path = layout.path_for(script_relative)
             if script_path.exists():
                 raise FileExistsError('该运行已有生成脚本，不能覆盖。')
             _atomic_create(script_path, source_bytes)

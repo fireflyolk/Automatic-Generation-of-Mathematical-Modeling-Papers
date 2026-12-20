@@ -63,12 +63,11 @@ class WorkflowHappyPathTests(unittest.TestCase):
         self.assertEqual(Stage.PREFLIGHT, state.next_stage)
         self.assertEqual((), state.artifacts)
 
-    def test_missing_and_ambiguous_inputs_pause_before_unsafe_work(self):
+    def test_problem_only_run_can_complete_without_an_attachment(self):
         engine = FakeWorkflowEngine(self.paths, self.projects, self.runs, events=[])
         state = engine.start(self.project.project_id, self.run.run_id, self.sources, ('problem1',))
-        self.assertEqual(RunStatus.PAUSED, state.status)
-        self.assertEqual(PauseReason.MISSING_DATA, state.pause_reason)
-        self.assertEqual(Stage.DATA_PROFILE, state.next_stage)
+        self.assertEqual(RunStatus.COMPLETED, state.status)
+        self.assertIn((Stage.DATA_PROFILE, 0), engine.events)
 
     def test_duplicate_input_selection_pauses_at_preflight(self):
         engine = FakeWorkflowEngine(self.paths, self.projects, self.runs, events=[])

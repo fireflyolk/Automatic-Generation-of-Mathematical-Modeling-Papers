@@ -32,7 +32,7 @@ class _FixtureBase(unittest.TestCase):
 
     def install(self, provider=Provider.CLAUDE):
         return PinnedInstallation(provider, self.root, Path(sys._base_executable), self.home,
-                                  '2.1.291' if provider is Provider.CLAUDE else '0.159.3',
+                                  '2.1.291' if provider is Provider.CLAUDE else '0.170.0',
                                   executable_digest(sys._base_executable))
 
 
@@ -65,7 +65,7 @@ class NativeBaselineTests(_FixtureBase):
         install = self.install(Provider.CODEX)
         probe = NativeLiveProbe(self.paths, self.root)
         with patch.object(PinnedInstallation,'locate',return_value=install), patch.object(
-                probe,'_capture',side_effect=[(0,'codex-cli 0.159.3'),(0,'Logged in using ChatGPT')]):
+                probe,'_capture',side_effect=[(0,'codex-cli 0.170.0'),(0,'Logged in using ChatGPT')]):
             assessment = probe.verify(Provider.CODEX)
         self.assertFalse(assessment.status.available)
         self.assertFalse(assessment.status.connection_verified)
@@ -82,7 +82,7 @@ class NativeBaselineTests(_FixtureBase):
             json.dumps({'type':'item.completed','item':{'id':'i1','type':'agent_message','text':'CODEX_CONNECTION_OK'}}),
             json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':0,'output_tokens':1}}),
         ))
-        captures = [(0,'codex-cli 0.159.3'),(0,'Logged in using ChatGPT'),(0,canary)]
+        captures = [(0,'codex-cli 0.170.0'),(0,'Logged in using ChatGPT'),(0,canary)]
         with patch.object(PinnedInstallation,'locate',return_value=install), patch.object(
                 probe,'_capture',side_effect=captures) as capture:
             assessment = probe.verify(Provider.CODEX, run_model_canary=True)
@@ -99,7 +99,7 @@ class NativeBaselineTests(_FixtureBase):
         probe = NativeLiveProbe(self.paths, self.root)
         bad_canary = json.dumps({'type':'thread.started','thread_id':'thread_probe'}) + '\n' + json.dumps({'type':'turn.started'}) + '\n' + json.dumps(
             {'type':'item.completed','item':{'id':'i1','type':'command_execution','command':'private'}})
-        captures = [(0,'codex-cli 0.159.3'),(0,'Logged in using ChatGPT'),(0,bad_canary)]
+        captures = [(0,'codex-cli 0.170.0'),(0,'Logged in using ChatGPT'),(0,bad_canary)]
         with patch.object(PinnedInstallation,'locate',return_value=install), patch.object(
                 probe,'_capture',side_effect=captures):
             assessment = probe.verify(Provider.CODEX, run_model_canary=True)

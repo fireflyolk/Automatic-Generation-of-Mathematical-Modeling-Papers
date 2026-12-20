@@ -12,6 +12,7 @@ from mathmodel_paper_studio.agents.deepseek_model_preferences import (
     DeepSeekModelPreferenceError,
     DeepSeekModelPreferenceStore,
 )
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog, style_gradient_title
 
 
 _EFFORT_LABELS = {
@@ -47,7 +48,9 @@ class DeepSeekModelDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
-        layout.addWidget(TitleLabel('DeepSeek 模型与推理强度', self))
+        dialog_title = TitleLabel('DeepSeek 模型与推理强度', self)
+        style_gradient_title(dialog_title)
+        layout.addWidget(dialog_title)
         self.disclosure_label = BodyLabel(
             '将使用 DEEPSEEK_API_KEY 读取账户可用模型目录；目录请求只发送 API Key，不发送题目、项目文件或提示词。',
             self,
@@ -87,6 +90,7 @@ class DeepSeekModelDialog(QDialog):
         self.save_button.clicked.connect(self._save_preference)
         self.cancel_button.clicked.connect(self.reject)
         self.set_loading()
+        apply_harmony_dialog(self)
 
     def set_loading(self):
         self.status_label.setText('正在读取 DeepSeek 模型目录…')

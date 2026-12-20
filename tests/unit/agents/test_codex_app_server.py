@@ -2,9 +2,11 @@ import json
 import threading
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import mathmodel_paper_studio.agents.codex_app_server as codex_app_server
 from mathmodel_paper_studio.agents.codex_app_server import (
     _APP_SERVER_ARGUMENTS,
     _decode_line,
@@ -23,7 +25,7 @@ _FEATURES = tuple(dict.fromkeys((
 
 class _Installation:
     provider = 'codex'
-    version = '0.159.3'
+    version = '0.170.0'
 
     def __init__(self, fake_root):
         self.executable = fake_root / 'codex.exe'
@@ -207,7 +209,7 @@ def test_verify_policy_is_local_only_and_checks_effective_thread(tmp_path, monke
     observation = server.verify_policy()
 
     assert observation.verified is True
-    assert observation.cli_version == '0.159.3'
+    assert observation.cli_version == '0.170.0'
     assert observation.memories_disabled is True
     assert observation.history_notes_disabled is True
     assert observation.cloud_skills_disabled is True
@@ -229,6 +231,55 @@ def test_verify_policy_is_local_only_and_checks_effective_thread(tmp_path, monke
     assert thread_call['params']['runtimeWorkspaceRoots'] == []
     assert len(created) == 1 and process.closed
     assert installation.revalidated >= 1
+
+
+def test_wall_time_rejects_values_above_1800_seconds(tmp_path, monkeypatch):
+    process = _FakeProcess()
+    server, installation, _created = _make_server(tmp_path, process, monkeypatch)
+
+    longer = CodexAppServer(
+        server.paths, installation, process_factory=lambda *_args: process,
+        environment_factory=lambda *_args: {}, wall_seconds=1800,
+    )
+    assert longer.wall_seconds == 1800
+
+    with pytest.raises(ValueError, match='wall time'):
+        CodexAppServer(
+            server.paths, installation, process_factory=lambda *_args: process,
+            environment_factory=lambda *_args: {}, wall_seconds=1801,
+        )
+
+
+@pytest.mark.parametrize(('elapsed', 'timed_out'), [(301, False), (899, False), (900, True)])
+def test_default_turn_deadline_allows_slow_codex_and_stops_at_its_bound(
+        tmp_path, monkeypatch, elapsed, timed_out):
+    class FakeClock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+    clock = FakeClock()
+    monkeypatch.setattr(codex_app_server, 'time',
+                        SimpleNamespace(monotonic=clock.monotonic, sleep=lambda _seconds: None))
+    process = _FakeProcess(
+        startup_events=[_thread_started(), _turn_completed()],
+        on_request=lambda request: setattr(clock, 'now', elapsed)
+        if request.get('method') == 'turn/start' else None,
+    )
+    server, _installation, _created = _make_server(tmp_path, process, monkeypatch)
+
+    if timed_out:
+        with pytest.raises(CodexAppServerError) as error:
+            server.generate('bounded fixture request', model='gpt-6.2-astra', effort='max')
+        assert error.value.diagnostic_code == 'codex_timeout'
+    else:
+        result = server.generate('bounded fixture request', model='gpt-6.2-astra', effort='max')
+        assert result.text == 'FINAL ANSWER'
+
+    assert any(call['method'] == 'turn/start' for call in process.requests)
+    assert process.closed
+    assert process.terminated
 
 
 def test_generation_uses_only_text_and_returns_completed_agent_message(tmp_path, monkeypatch):
@@ -686,6 +737,45 @@ def test_failed_turn_does_not_return_partial_or_delta_text(tmp_path, monkeypatch
     with pytest.raises(CodexAppServerError):
         server.generate('data')
 
+    assert process.closed
+
+
+def test_long_code_stream_keeps_reading_until_verified_turn_completion(tmp_path, monkeypatch):
+    text = json.dumps({'source': '# ' + 'a' * 10000 + '\nprint(1)\n', 'outputs': []})
+
+    class LongResponseProcess(_FakeProcess):
+        def write_stdin(self, data):
+            super().write_stdin(data)
+            if json.loads(data).get('method') != 'turn/start':
+                return
+            for character in text:
+                self.stdout.append(_line(_notification('item/agentMessage/delta', {
+                    'threadId': 'thread-1', 'turnId': 'turn-1',
+                    'itemId': 'message-1', 'delta': character,
+                })))
+            self.stdout.append(_line(_completed_item({
+                'id': 'message-1', 'type': 'agentMessage',
+                'phase': 'final_answer', 'text': text,
+            })))
+            self.stdout.append(_line(_turn_completed(items_view='notLoaded', text='')))
+
+        def read(self, channel, size=4096):
+            source = self.stdout if channel == 'stdout' else self.stderr
+            if not source:
+                return None
+            record = source.popleft()
+            if len(record) > size:
+                source.appendleft(record[size:])
+            return record[:size]
+
+    process = LongResponseProcess(turn={'turn': {'id': 'turn-1', 'status': 'inProgress'}})
+    server, _installation, _created = _make_server(tmp_path, process, monkeypatch)
+    deltas = []
+
+    result = server.generate('data', on_agent_text=lambda _, delta: deltas.append(delta))
+
+    assert ''.join(deltas) == result.text == text
+    assert result.observation.verified
     assert process.closed
 
 

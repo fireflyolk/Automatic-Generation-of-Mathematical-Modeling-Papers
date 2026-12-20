@@ -19,6 +19,7 @@ from mathmodel_paper_studio.inputs.pdf_reader import read_pdf
 from mathmodel_paper_studio.inputs.profiling import ImportLimits, read_source_bounded
 from mathmodel_paper_studio.inputs.xlsx_reader import xlsx_sheet_names
 from mathmodel_paper_studio.projects.project_service import ProjectService
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog, style_gradient_title
 from mathmodel_paper_studio.ui.workers import FunctionWorker
 
 
@@ -46,6 +47,8 @@ def _set_status_state(label, state):
     colors = _status_color_pair(state)
     if colors is None:
         setCustomStyleSheet(label, '', '')
+        if hasattr(label, 'setTextColor'):
+            label.setTextColor(QColor('#50637c'), QColor('#50637c'))
         return
     light, dark = colors
     setCustomStyleSheet(label, f'QLabel {{ color: {light}; }}',
@@ -77,7 +80,9 @@ class ProjectWizard(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 16, 20, 16)
         outer.setSpacing(12)
-        outer.addWidget(TitleLabel('新建项目', self))
+        wizard_title = TitleLabel('新建项目', self)
+        style_gradient_title(wizard_title)
+        outer.addWidget(wizard_title)
         outer.addWidget(CaptionLabel('导入的题目、数据和模板会复制到 F: 项目目录；来源文件保持不变。', self))
 
         self.content_scroll_area = QScrollArea(self)
@@ -135,7 +140,7 @@ class ProjectWizard(QDialog):
         files_layout = QVBoxLayout(files_card)
         files_layout.addWidget(TitleLabel('数据与 Word 模板', files_card))
         source_help = CaptionLabel(
-            '可从任意本地磁盘（如 C:、D:、F:）导入 CSV/XLSX/DOCX，可多选最多 32 个；DOCX 模板单独选择。未选模板时默认使用内置 B078 论文格式。源文件会复制到 F: 应用数据目录，原件保持不变。',
+            '数据文件可选，可从任意本地磁盘（如 C:、D:、F:）导入 CSV/XLSX/DOCX，最多 32 个；DOCX 模板单独选择。未选模板时默认使用内置 B078 论文格式。源文件会复制到 F: 应用数据目录，原件保持不变。',
             files_card,
         )
         source_help.setWordWrap(True)
@@ -189,7 +194,7 @@ class ProjectWizard(QDialog):
         outer.addWidget(self.import_progress)
 
         self.error_label = BodyLabel(
-            '请填写项目名称、题目内容，并至少选择一个数据文件。',
+            '请填写项目名称和题目内容；数据文件可选。',
             self,
         )
         self.error_label.setWordWrap(True)
@@ -230,6 +235,7 @@ class ProjectWizard(QDialog):
         self.setTabOrder(self.remove_source_button, self.cancel_button)
         self.setTabOrder(self.cancel_button, self.create_button)
         self._update_validity()
+        apply_harmony_dialog(self)
 
     def reject(self):
         if self._worker is not None:
@@ -450,12 +456,10 @@ class ProjectWizard(QDialog):
             missing.append('项目名称')
         if not self.problem_input.toPlainText().strip():
             missing.append('题目内容')
-        if not self._source_files:
-            missing.append('数据文件')
         return missing
 
     def _inputs_valid(self):
-        return not self._missing_fields() and self._worker is None
+        return not self._missing_fields() and self._worker is None and self._input_error is None
 
     def _update_validity(self):
         valid = self._inputs_valid()

@@ -12,6 +12,7 @@ from mathmodel_paper_studio.execution.windows_sandbox import (
     build_sandbox_configuration,
     guest_command,
 )
+from mathmodel_paper_studio.execution.limits import MAX_CALCULATION_OUTPUTS
 from mathmodel_paper_studio.agents.preflight import Provider
 from mathmodel_paper_studio.bootstrap.paths import AppPaths
 from mathmodel_paper_studio.domain.models import Project, Run, RunStatus, StageStatus
@@ -38,6 +39,17 @@ def make_layout(test):
 
 
 class WindowsSandboxConfigurationTests(unittest.TestCase):
+    def test_output_plan_limit_matches_the_workflow_chart_budget(self):
+        accepted = tuple(
+            ArtifactExpectation(f'40_results/result-{index:02d}.csv', 'table')
+            for index in range(MAX_CALCULATION_OUTPUTS)
+        )
+        rejected = (*accepted, ArtifactExpectation('40_results/extra.csv', 'table'))
+
+        self.assertEqual(36, MAX_CALCULATION_OUTPUTS)
+        self.assertTrue(WindowsSandboxExecutor._valid_output_plan(accepted))
+        self.assertFalse(WindowsSandboxExecutor._valid_output_plan(rejected))
+
     def test_source_runtime_uses_explicit_f_drive_configuration(self):
         runtime = r'F:\MathModelPaperStudio\downloads\computation-runtime'
         with patch.dict(os.environ, {'MMPS_COMPUTATION_RUNTIME_ROOT': runtime}):
@@ -426,3 +438,37 @@ class WindowsSandboxConfigurationTests(unittest.TestCase):
 
         self.assertEqual(StageStatus.PAUSED, result.stage_status)
         start.assert_not_called()
+
+    def test_no_data_files_still_starts_with_read_only_script_snapshot(self):
+        paths, _, layout = make_layout(self)
+        runtime_root = paths.root / 'runtime'
+        runtime_root.mkdir()
+        (runtime_root / 'runtime-manifest.json').write_text('{}', encoding='utf-8')
+        executor = WindowsSandboxExecutor(runtime_root, cli_path=paths.root / 'wsb.exe')
+        source = layout.path_for('30_src/generated.py')
+        source.write_text('print(1)\n', encoding='utf-8')
+        observed = {}
+
+        def start(command, **kwargs):
+            config = ElementTree.fromstring(command[command.index('--config') + 1])
+            mappings = config.find('MappedFolders')
+            input_mapping = mappings[0]
+            input_root = Path(input_mapping.findtext('HostFolder'))
+            observed['files'] = [path.name for path in input_root.iterdir()]
+            observed['readonly'] = input_mapping.findtext('ReadOnly')
+            observed['network'] = config.findtext('Networking')
+            return type('Result', (), {'returncode': 1})()
+
+        with patch.object(executor, 'available', return_value=(True, 'ready')), \
+                patch.object(executor, '_stop', return_value=True), \
+                patch('mathmodel_paper_studio.execution.windows_sandbox.subprocess.run', side_effect=start):
+            result = executor.execute(
+                layout, source, (), (ArtifactExpectation('40_results/result.csv', 'table'),),
+                memory_mib=2048, wall_seconds=30, artifact_bytes=1024,
+                expected_input_hashes=(),
+            )
+
+        self.assertEqual(StageStatus.PAUSED, result.stage_status)
+        self.assertEqual(['generated.py'], observed['files'])
+        self.assertEqual('true', observed['readonly'])
+        self.assertEqual('Disable', observed['network'])

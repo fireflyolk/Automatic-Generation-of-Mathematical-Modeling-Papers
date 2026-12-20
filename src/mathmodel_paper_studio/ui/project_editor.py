@@ -12,6 +12,7 @@ from qfluentwidgets import (
 from mathmodel_paper_studio.bootstrap.paths import validate_import_source_path, validate_managed_path
 from mathmodel_paper_studio.domain.models import Project, SourceFile
 from mathmodel_paper_studio.inputs.import_service import MAX_PROBLEM_TEXT_BYTES
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog, style_gradient_title
 from mathmodel_paper_studio.ui.workers import FunctionWorker
 
 _DATA_KINDS = frozenset(('csv', 'xlsx', 'docx_data'))
@@ -74,9 +75,11 @@ class ProjectEditorDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
-        layout.addWidget(TitleLabel(f'编辑项目：{project.title}', self))
+        editor_title = TitleLabel(f'编辑项目：{project.title}', self)
+        style_gradient_title(editor_title)
+        layout.addWidget(editor_title)
         help_label = BodyLabel(
-            '题目文字可直接修改；数据通过增删或重新选择文件替换。保存会生成新版本，已有运行记录和旧输入保留。',
+            '题目文字可直接修改；数据文件可选，可增删或重新选择文件替换。保存会生成新版本，已有运行记录和旧输入保留。',
             self,
         )
         help_label.setWordWrap(True)
@@ -154,6 +157,7 @@ class ProjectEditorDialog(QDialog):
         self._install_file_shortcuts()
         self._update_history_buttons()
         self._update_dirty_state()
+        apply_harmony_dialog(self)
 
     @property
     def source_files(self) -> tuple[Path, ...]:
@@ -302,9 +306,6 @@ class ProjectEditorDialog(QDialog):
             return
         if len(problem.encode('utf-8')) > MAX_PROBLEM_TEXT_BYTES:
             self.status_label.setText('题目文本超过 1 MiB 上限。')
-            return
-        if not self._source_paths:
-            self.status_label.setText('至少保留一个数据文件。')
             return
         self._set_busy(True)
         self._worker = FunctionWorker(lambda _cancel, emit: self.service.update_inputs(

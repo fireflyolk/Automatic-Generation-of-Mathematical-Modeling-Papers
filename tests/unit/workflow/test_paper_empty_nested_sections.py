@@ -10,7 +10,7 @@ from mathmodel_paper_studio.workflow.live_engine import LiveWorkflowEngine, _res
 from tests.unit.workflow.test_paper_optional_evidence import draft_with_evidence_field
 
 
-def nested_workflow(tmp_path, children, *, extra_field=False):
+def nested_workflow(tmp_path, children, *, extra_field=False, subsection_only=False):
     engine, context, run, _ = draft_with_evidence_field(tmp_path, 'subsection')
     build_response = engine._request
     calls, raw_responses = [], []
@@ -23,6 +23,8 @@ def nested_workflow(tmp_path, children, *, extra_field=False):
         value = build_response(context, set(schema), extra, cancel_event, None,
                                schema_override=schema, response_validator=lambda value: None)
         for section in value['sections']:
+            if subsection_only and section['section_key'] in {'assumptions', 'notation'}:
+                section['paragraphs'] = []
             for subsection in section['subsections']:
                 subsection['subsections'] = copy.deepcopy(children)
                 if extra_field:
@@ -66,6 +68,25 @@ def test_empty_children_do_not_hide_unrelated_unknown_fields(tmp_path):
     _, _, run, _, _ = nested_workflow(tmp_path, [], extra_field=True)
     with pytest.raises(ValueError):
         run()
+
+
+def test_chapters_with_prose_only_in_subsections_are_written_and_cached(tmp_path):
+    engine, context, run, calls, _ = nested_workflow(tmp_path, [], subsection_only=True)
+    combined = run()
+    assert len(calls) == 8
+    draft = engine._paper_draft(context, combined, ())
+    chapters = [section for section in draft.sections
+                if section.section_key in {'assumptions', 'notation'}]
+    assert len(chapters) == 2
+    assert all(not chapter.paragraphs and chapter.subsections for chapter in chapters)
+    template = write_generic_template(tmp_path, draft)
+    word = write_paper(template[0], tmp_path, template[1], template[2], draft)
+    with ZipFile(word.path) as archive:
+        xml = archive.read('word/document.xml').decode('utf-8')
+    assert '模型假设' in xml and '符号说明' in xml
+    assert xml.count('本小节说明边界条件与模型推导') >= len(chapters)
+    assert run() == combined
+    assert len(calls) == 8
 
 
 def test_subsection_field_error_has_specific_repair_guidance_category():

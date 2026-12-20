@@ -10,8 +10,8 @@ from docx import Document
 from mathmodel_paper_studio.paper.template_inspector import inspect_template
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping
 from mathmodel_paper_studio.paper.docx_writer import (
-    EquationDraft, FigureDraft, PaperDraft, SubsectionDraft, TableDraft, TextSection,
-    _math_paragraph, write_paper,
+    DocxWriteError, EquationDraft, FigureDraft, PaperDraft, SubsectionDraft,
+    TableDraft, TextSection, _math_paragraph, write_paper,
 )
 from tests.fixtures.docx.fixture_factory import DOCUMENT_XML, PNG_DATA, write_fixture
 
@@ -82,15 +82,29 @@ class DocxWriterTests(unittest.TestCase):
         self.assertEqual(first_bytes, first.path.read_bytes())
 
     def test_unevidenced_claim_review_stays_out_of_body_and_bad_image_is_rejected(self):
-        draft = PaperDraft(sections=(TextSection('abstract', ('结论需要复核。',)),))
+        draft = PaperDraft(
+            sections=(TextSection('abstract', ('结论需要复核。',)),),
+            pending_reviews=('宽表未写入论文正文；CSV留在项目产物中。',),
+        )
         result = write_paper(self.template, self.output_dir, self.inspection, self.mapping, draft)
         with ZipFile(result.path) as archive:
             document = archive.read('word/document.xml').decode('utf-8')
             audit = archive.read('customXml/mmps-paper-review.xml').decode('utf-8')
         self.assertNotIn('待人工核验', document)
+        self.assertNotIn('宽表未写入', document)
+        self.assertIn('宽表未写入论文正文', audit)
         self.assertIn('内容尚未关联证据', audit)
         with self.assertRaises(ValueError):
             FigureDraft('results_figure', b'bad-image', 'png', 'x', (EVIDENCE,))
+
+    def test_writer_rejects_tables_wider_than_manuscript_policy(self):
+        draft = PaperDraft(tables=(TableDraft(
+            'results_table', tuple(f'列{i}' for i in range(1, 8)),
+            (tuple(str(i) for i in range(1, 8)),), (EVIDENCE,),
+        ),))
+
+        with self.assertRaisesRegex(DocxWriteError, 'may not exceed 6 columns'):
+            write_paper(self.template, self.output_dir, self.inspection, self.mapping, draft)
 
     def test_template_copy_uses_bounded_streaming_not_read_bytes(self):
         with patch.object(Path, 'read_bytes', side_effect=AssertionError('unbounded read')):

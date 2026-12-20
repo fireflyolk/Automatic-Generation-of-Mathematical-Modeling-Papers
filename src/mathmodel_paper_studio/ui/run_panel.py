@@ -12,17 +12,22 @@ from mathmodel_paper_studio.agents.preflight import Provider
 from mathmodel_paper_studio.domain.models import RunStatus
 from mathmodel_paper_studio.domain.models import StageStatus
 from mathmodel_paper_studio.ui.workers import FunctionWorker
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_glass_tree, style_gradient_title
 from mathmodel_paper_studio.ui.run_timeline import RunTimelineWidget
 from mathmodel_paper_studio.ui.run_observer import RunObserverDialog
 from mathmodel_paper_studio.ui.paper_preview import PaperPreviewDialog
-from mathmodel_paper_studio.workflow.progress import RunProgressReporter
+from mathmodel_paper_studio.workflow.progress import ProgressKind, RunProgressReporter
 from mathmodel_paper_studio.workflow.stages import PauseReason, WORKFLOW_STAGES
 
 _STATUS_TEXT = {
-    RunStatus.CREATED: '等待审核', RunStatus.RUNNING: '运行中', RunStatus.PAUSED: '已暂停',
-    RunStatus.COMPLETED: '已完成', RunStatus.FAILED: '运行失败', RunStatus.CANCELLED: '已取消',
+    RunStatus.CREATED: '等待审核', RunStatus.RUNNING: '运行中', RunStatus.PAUSED: '已暂停（断点已保存）',
+    RunStatus.COMPLETED: '已完成', RunStatus.FAILED: '运行中断', RunStatus.CANCELLED: '已停止',
 }
-_PROVIDER_TEXT = {Provider.CODEX: 'Codex', Provider.DEEPSEEK: 'DeepSeek API'}
+_PROVIDER_TEXT = {
+    Provider.CODEX: 'Codex',
+    Provider.DEEPSEEK: 'DeepSeek API',
+    Provider.AGY: 'Antigravity (AGY)',
+}
 _STAGE_TEXT = {
     'preflight': '运行预检', 'data_profile': '数据概况',
     'problem_decomposition': '问题拆解', 'model_proposal': '模型方案',
@@ -54,7 +59,12 @@ class RunPanel(QWidget):
     state_changed = Signal(object)
     resume_requested = Signal(str)
     cancel_requested = Signal(str)
+    pause_requested = Signal(str)
+    project_switch_requested = Signal(str)
+    operation_launched = Signal(object, object)
     artifact_access_requested = Signal()
+    saved_run_refresh_requested = Signal()
+    completed_run_requested = Signal()
 
     def __init__(self, parent=None, *, thread_pool=None):
         super().__init__(parent)
@@ -62,20 +72,39 @@ class RunPanel(QWidget):
         self.run_id = ''
         self._worker = None
         self._worker_signals = None
+        self._worker_managed_externally = False
         self._current_status = RunStatus.CREATED
         self._completed_stages = 0
         self._stage_total = len(WORKFLOW_STAGES)
         self._resume_operation = None
         self._cancel_operation = None
+        self._pause_operation = None
+        self._has_resumable_next_stage = False
         self._resume_blocked_reason = ''
         self._run_controls_locked = False
+        self._viewing_saved_run = False
         self._progress_reporter = None
         self._timeline_user_collapsed = None
         self._timeline_requested_visible = False
+        self._parallel_buttons = []
         self.setObjectName('runPanel')
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        self.parallel_bar_card = CardWidget(self)
+        self.parallel_bar_card.setObjectName('parallelTasksBar')
+        parallel_bar_layout = QHBoxLayout(self.parallel_bar_card)
+        parallel_bar_layout.setContentsMargins(12, 6, 12, 6)
+        parallel_bar_layout.setSpacing(8)
+        self.parallel_bar_label = CaptionLabel('并行论文任务：', self.parallel_bar_card)
+        parallel_bar_layout.addWidget(self.parallel_bar_label)
+        self._parallel_buttons_layout = QHBoxLayout()
+        self._parallel_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self._parallel_buttons_layout.setSpacing(6)
+        parallel_bar_layout.addLayout(self._parallel_buttons_layout, 1)
+        self.parallel_bar_card.hide()
+        layout.addWidget(self.parallel_bar_card)
 
         self.content_scroll_area = QScrollArea(self)
         self.content_scroll_area.setObjectName('runContentScrollArea')
@@ -93,7 +122,10 @@ class RunPanel(QWidget):
         summary_card = CardWidget(content)
         summary_card.setObjectName('runSummaryCard')
         summary_layout = QVBoxLayout(summary_card)
-        summary_layout.addWidget(TitleLabel('运行与审核', summary_card))
+        run_title = TitleLabel('运行与审核', summary_card)
+        run_title.setObjectName('runPageTitle')
+        style_gradient_title(run_title)
+        summary_layout.addWidget(run_title)
         self.current_agent_label = BodyLabel('当前 Agent：尚未选择', summary_card)
         self.current_agent_label.setObjectName('currentRunAgent')
         summary_layout.addWidget(self.current_agent_label)
@@ -119,6 +151,9 @@ class RunPanel(QWidget):
         stages_layout = QVBoxLayout(stages_card)
         stages_header = QHBoxLayout()
         stages_header.addWidget(TitleLabel('阶段记录', stages_card), 1)
+        self.completed_run_button = PushButton('查看最近完成的运行', stages_card)
+        self.completed_run_button.setObjectName('showLastCompletedRun')
+        stages_header.addWidget(self.completed_run_button)
         self.open_paper_preview_button = PushButton('实时论文预览', stages_card)
         self.open_paper_preview_button.setObjectName('openLivePaperPreview')
         self.open_paper_preview_button.setAccessibleName('打开实时论文 Word 预览窗口')
@@ -183,10 +218,13 @@ class RunPanel(QWidget):
 
         artifact_row = QHBoxLayout()
         self.artifact_access_label = CaptionLabel(
-            '运行产物和 Word 结构审核位于“项目与数据”页面。', self,
+            '论文成果与产物审核位于“项目与数据”页面；关闭窗口会自动保存断点。', self,
         )
         self.artifact_access_label.setWordWrap(True)
         artifact_row.addWidget(self.artifact_access_label, 1)
+        self.refresh_saved_run_button = PushButton('刷新运行记录', self)
+        self.refresh_saved_run_button.setObjectName('refreshSavedRun')
+        artifact_row.addWidget(self.refresh_saved_run_button)
         self.artifact_button = PushButton('查看产物审核', self)
         self.artifact_button.setObjectName('artifactReviewButton')
         self.artifact_button.setAccessibleName('查看运行产物审核')
@@ -194,21 +232,32 @@ class RunPanel(QWidget):
         layout.addLayout(artifact_row)
 
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.cancel_button = PushButton('取消运行', self)
         self.cancel_button.setObjectName('cancelRunButton')
         self.cancel_button.setAccessibleName('取消运行')
+        self.pause_button = PushButton('暂停保存', self)
+        self.pause_button.setObjectName('pauseRunButton')
+        self.pause_button.setAccessibleName('暂停并保存断点')
+        self.pause_button.setToolTip('安全保存当前已完成阶段检查点并暂停，重启后可直接继续')
         self.resume_button = PrimaryPushButton('继续运行', self)
         self.resume_button.setObjectName('resumeRunButton')
         self.resume_button.setAccessibleName('继续运行')
         self.cancel_button.setEnabled(False)
+        self.pause_button.setEnabled(False)
         self.resume_button.setEnabled(False)
         actions.addStretch(1)
         actions.addWidget(self.cancel_button)
+        actions.addWidget(self.pause_button)
         actions.addWidget(self.resume_button)
         layout.addLayout(actions)
         self.artifact_button.clicked.connect(self.artifact_access_requested.emit)
+        self.refresh_saved_run_button.clicked.connect(self.saved_run_refresh_requested.emit)
+        self.completed_run_button.clicked.connect(self.completed_run_requested.emit)
         self.cancel_button.clicked.connect(self.cancel)
+        self.pause_button.clicked.connect(self.pause)
         self.resume_button.clicked.connect(self.resume)
+        apply_harmony_glass_tree(self)
 
     def begin_progress_run(self, run_id: str) -> RunProgressReporter:
         run_id = str(run_id)
@@ -312,20 +361,206 @@ class RunPanel(QWidget):
         self._refresh_controls()
         self.state_changed.emit(status)
 
+    def set_parallel_sessions(self, items, active_project_id=None):
+        """Render clickable pills for concurrently tracked paper runs."""
+        for button in self._parallel_buttons:
+            self._parallel_buttons_layout.removeWidget(button)
+            button.deleteLater()
+        self._parallel_buttons.clear()
+        while self._parallel_buttons_layout.count():
+            child = self._parallel_buttons_layout.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        if not items:
+            self.parallel_bar_card.hide()
+            return
+        running_count = sum(1 for item in items if item.get('running'))
+        paused_count = sum(1 for item in items if item.get('status') is RunStatus.PAUSED)
+        self.parallel_bar_label.setText(
+            f'并行任务（运行中 {running_count} / 断点 {paused_count}）：'
+        )
+        for item in items[:5]:
+            project_id = item['project_id']
+            title = str(item.get('title') or project_id)[:12]
+            running = bool(item.get('running'))
+            status = item.get('status')
+            dot = '●' if running else ('○' if status is RunStatus.PAUSED else '✓')
+            state_txt = '运行中' if running else _STATUS_TEXT.get(status, '')
+            button = (
+                PrimaryPushButton(f'{dot} {title} · {state_txt}', self.parallel_bar_card)
+                if project_id == active_project_id
+                else PushButton(f'{dot} {title} · {state_txt}', self.parallel_bar_card)
+            )
+            button.setToolTip(f'切换到项目「{item.get("title") or project_id}」的运行面板')
+            button.clicked.connect(
+                lambda _checked=False, pid=project_id: self.project_switch_requested.emit(pid),
+            )
+            self._parallel_buttons_layout.addWidget(button)
+            self._parallel_buttons.append(button)
+        self._parallel_buttons_layout.addStretch(1)
+        apply_harmony_glass_tree(self.parallel_bar_card)
+        self.parallel_bar_card.show()
+
+    def set_pause_operation(self, pause_operation):
+        self._pause_operation = pause_operation
+        self._refresh_controls()
+
+    def set_worker_managed_externally(self, managed: bool):
+        self._worker_managed_externally = bool(managed)
+
+    def detach_active_worker(self):
+        """Detach UI slots from the current worker without stopping it."""
+        worker, signals = self._worker, self._worker_signals
+        if signals is not None:
+            for signal, slot in (
+                (signals.event_received, self._on_event),
+                (signals.succeeded, self._on_success),
+                (signals.failed, self._on_failure),
+                (signals.finished, self._on_finished),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self._worker = None
+        self._worker_signals = None
+        self._worker_managed_externally = False
+        self._pause_operation = None
+        self._refresh_controls()
+        return worker, signals
+
+    def attach_active_worker(
+        self,
+        worker,
+        signals,
+        *,
+        run_id: str,
+        provider,
+        status=RunStatus.RUNNING,
+        status_text: str = '',
+        completed_stages: int = 0,
+        stage_lines=(),
+        event_lines=(),
+        progress_events=(),
+        resume_operation=None,
+        cancel_operation=None,
+        pause_operation=None,
+    ):
+        """Attach an already-running background project session to this panel."""
+        if self._worker is not None and self._worker is not worker:
+            self.detach_active_worker()
+        self._viewing_saved_run = False
+        self._resume_operation = resume_operation
+        self._cancel_operation = cancel_operation
+        self._pause_operation = pause_operation
+        self._completed_stages = int(completed_stages)
+        self._has_resumable_next_stage = True
+        self.begin_progress_run(run_id)
+        self.set_provider(provider)
+        self.stage_list.clear()
+        for line in stage_lines:
+            self.stage_list.addItem(line)
+        self.event_view.clear()
+        if event_lines:
+            self.event_view.setPlainText('\n'.join(event_lines[-200:]))
+        for progress_event in progress_events:
+            self.run_timeline.append_event(progress_event)
+            self.run_observer.append_event(progress_event)
+            self.paper_preview.append_event(progress_event)
+        self._worker = worker
+        self._worker_signals = signals
+        self._worker_managed_externally = True
+        if signals is not None:
+            signals.event_received.connect(self._on_event)
+            signals.succeeded.connect(self._on_success)
+            signals.failed.connect(self._on_failure)
+            signals.finished.connect(self._on_finished)
+        self.set_run_state(status, status_text)
+
     def _refresh_controls(self):
         active = self._worker is not None
+        status_text = self.status_label.text()
+        stopping = ('正在取消' in status_text) or ('正在暂停' in status_text)
+        self.refresh_saved_run_button.setEnabled(not active)
+        self.completed_run_button.setEnabled(not active)
         self.cancel_button.setEnabled(
-            not self._run_controls_locked
-            and self._current_status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED)
-            and '正在取消' not in self.status_label.text())
+            not self._run_controls_locked and not self._viewing_saved_run
+            and (active or self._current_status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED))
+            and not stopping)
+        self.pause_button.setEnabled(
+            not self._run_controls_locked and not self._viewing_saved_run
+            and active and not stopping)
+        can_resume_status = (
+            self._current_status is RunStatus.PAUSED
+            or (
+                self._resume_operation is not None
+                and self._has_resumable_next_stage
+                and self._current_status in (RunStatus.RUNNING, RunStatus.CANCELLED, RunStatus.FAILED)
+            )
+        )
         self.resume_button.setEnabled(
-            not self._run_controls_locked and not self._resume_blocked_reason and not active
-            and self._current_status is RunStatus.PAUSED)
+            not self._run_controls_locked and not self._viewing_saved_run
+            and not self._resume_blocked_reason and not active
+            and can_resume_status)
+
+    def clear_saved_run(self):
+        if self.run_id:
+            self.begin_progress_run('no-saved-run')
+        self._progress_reporter = None
+        self.set_run_id('')
+        self._resume_operation = self._cancel_operation = self._pause_operation = None
+        self._has_resumable_next_stage = False
+        self._viewing_saved_run = False
+        self._completed_stages = 0
+        self.stage_list.clear()
+        self.event_view.clear()
+        self.set_run_state(RunStatus.CREATED, '尚未选择运行。')
+        self.cancel_button.setEnabled(False)
+        self.pause_button.setEnabled(False)
+        self.current_stage_label.setText('当前阶段：等待开始')
+
+    def show_saved_run(self, state, *, read_only=True, resume_operation=None,
+                       cancel_operation=None, pause_operation=None, recent_events=()):
+        if read_only or resume_operation is not None:
+            self._resume_operation = resume_operation
+            self._cancel_operation = cancel_operation
+            self._pause_operation = pause_operation
+        self._viewing_saved_run = read_only
+        reporter = self.begin_progress_run(state.run_id)
+        self.set_workflow_state(state)
+        if read_only and state.status is RunStatus.RUNNING:
+            self.status_label.setText('最近保存状态为运行中。可刷新运行记录查看进度。')
+        elif read_only and state.status is RunStatus.PAUSED:
+            self.resume_button.setToolTip('此窗口仅查看已保存记录。请在原运行窗口继续。')
+        elif not read_only and state.next_stage is not None and resume_operation is not None:
+            stage_name = _STAGE_TEXT.get(state.next_stage.value, state.next_stage.value)
+            if state.status in (RunStatus.CANCELLED, RunStatus.FAILED, RunStatus.RUNNING):
+                self.status_label.setText(
+                    f'已恢复断点（已完成 {self._completed_stages}/{self._stage_total} 阶段），'
+                    f'点击「继续运行」可从「{stage_name}」接续。'
+                )
+            self.resume_button.setToolTip(
+                f'从第 {self._completed_stages + 1}/{self._stage_total} 阶段（{stage_name}）接续运行'
+            )
+        self.event_view.clear()
+        if recent_events:
+            for line in recent_events[-50:]:
+                self.event_view.appendPlainText(str(line))
+        self.event_view.appendPlainText(
+            f'已从本地断点恢复运行记录（已完成 {self._completed_stages}/{self._stage_total} 个阶段）。'
+        )
+        for artifact in state.artifacts:
+            if self.run_timeline.set_artifact_review_status(
+                    artifact.evidence_id, 'pending', '等待重新校验'):
+                continue
+            reporter.emit(ProgressKind.ARTIFACT_CREATED, '已恢复保存的运行产物',
+                          stage=artifact.stage, attempt=artifact.attempt, artifact=artifact)
 
     def set_workflow_state(self, state):
         self._resume_blocked_reason = ''
         self.resume_button.setToolTip('')
         self.set_run_id(state.run_id)
+        self.set_provider(state.provider)
         self.stage_list.clear()
         for record in state.stage_records:
             stage = _STAGE_TEXT.get(record.stage.value, record.stage.value)
@@ -335,6 +570,7 @@ class RunPanel(QWidget):
             record.stage for record in state.stage_records
             if record.status is StageStatus.COMPLETED
         })
+        self._has_resumable_next_stage = state.next_stage is not None
         if state.next_stage is not None:
             stage = _STAGE_TEXT.get(state.next_stage.value, state.next_stage.value)
             self.stage_list.addItem(f'下一阶段：{stage}')
@@ -356,6 +592,7 @@ class RunPanel(QWidget):
             raise RuntimeError('已有后台任务正在运行。')
         if not callable(operation):
             raise TypeError('运行任务必须是可调用对象。')
+        self._viewing_saved_run = False
         self._resume_operation = resume_operation
         self._cancel_operation = cancel_operation
         self._launch(operation)
@@ -363,11 +600,13 @@ class RunPanel(QWidget):
     def _launch(self, operation):
         self._worker = FunctionWorker(operation)
         self._worker_signals = self._worker.signals
+        self._worker_managed_externally = False
         self._worker_signals.event_received.connect(self._on_event)
         self._worker_signals.succeeded.connect(self._on_success)
         self._worker_signals.failed.connect(self._on_failure)
         self._worker_signals.finished.connect(self._on_finished)
         self.set_run_state(RunStatus.RUNNING)
+        self.operation_launched.emit(self._worker, self._worker_signals)
         self.thread_pool.start(self._worker)
 
     def _on_event(self, text: str):
@@ -392,18 +631,35 @@ class RunPanel(QWidget):
     def _on_finished(self):
         self._worker = None
         signals, self._worker_signals = self._worker_signals, None
-        if signals is not None:
+        managed = self._worker_managed_externally
+        self._worker_managed_externally = False
+        if signals is not None and not managed:
             signals.deleteLater()
         self._refresh_controls()
         self.state_changed.emit(self._current_status)
 
+    def pause(self):
+        if self._run_controls_locked or self._viewing_saved_run:
+            return
+        if self._worker is None:
+            return
+        if callable(self._pause_operation):
+            self._pause_operation()
+        else:
+            self.pause_requested.emit(self.run_id)
+            self._worker.cancel()
+        self.status_label.setText('正在保存断点并暂停；当前阶段完成后将安全暂停，下次可直接继续。')
+        self.pause_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+
     def cancel(self):
-        if self._run_controls_locked:
+        if self._run_controls_locked or self._viewing_saved_run:
             return
         if self._worker is not None:
             self._worker.cancel()
             self.status_label.setText('正在取消；当前阶段收到取消信号后会停止。')
             self.cancel_button.setEnabled(False)
+            self.pause_button.setEnabled(False)
             return
         if self.run_id:
             if self._cancel_operation is not None:
@@ -412,7 +668,8 @@ class RunPanel(QWidget):
                 self.cancel_requested.emit(self.run_id)
 
     def resume(self):
-        if self._run_controls_locked or self._resume_blocked_reason or self._worker is not None:
+        if (self._run_controls_locked or self._viewing_saved_run
+                or self._resume_blocked_reason or self._worker is not None):
             return
         if self._resume_operation is not None:
             self._launch(self._resume_operation)

@@ -2,6 +2,7 @@
 
 MAX_PAPER_EQUATIONS = 128
 MAX_BATCH_EQUATIONS = 64
+MAX_MANUSCRIPT_TABLE_COLUMNS = 6
 
 
 def equation_budget(already_committed):

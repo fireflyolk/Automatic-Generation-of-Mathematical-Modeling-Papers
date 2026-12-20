@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QTextBrowser, QVBoxLayout
 
 from mathmodel_paper_studio.domain.models import Stage
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog
 from mathmodel_paper_studio.workflow.progress import ProgressKind, RunProgressEvent
 
 _MAX_SECTIONS = 64
@@ -67,6 +68,7 @@ class PaperPreviewDialog(QDialog):
         actions.addWidget(self.copy_button)
         layout.addLayout(actions)
         self.copy_button.clicked.connect(self._copy_preview)
+        apply_harmony_dialog(self)
 
     def reset_for_run(self, run_id):
         run_id = str(run_id)

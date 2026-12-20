@@ -27,6 +27,7 @@ _A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
 _R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
 _PLACEHOLDER = re.compile(r'\{\{[^{}]{1,128}\}\}')
 _EVIDENCE_ID = re.compile(r'^[a-z][a-z0-9_-]{2,63}$')
+_WRITTEN_SUBHEADING = re.compile(r'[0-9]+\.[0-9]+\s+\S')
 _MAX_REPORT_KEYS = 256
 
 
@@ -123,12 +124,22 @@ def _section_has_content(document, source_anchor, source_anchors, output_anchors
     parent = parents.get(heading)
     if parent is None:
         return False
-    output_heading_nodes = {paragraphs[item.index] for item in output_anchors
+    source_labels = {item.label for item in source_anchors if item.kind == 'heading'}
+    output_heading_nodes = {paragraphs[item.index]: item for item in output_anchors
                             if item.kind == 'heading' and item.index < len(paragraphs)}
     siblings = list(parent)
     ignored_markers = ('证据：', '待人工核验：', '待补文献：')
     for sibling in siblings[siblings.index(heading) + 1:]:
-        if sibling in output_heading_nodes or sibling.tag in (_W + 'sectPr', _W + 'tbl'):
+        if sibling.tag in (_W + 'sectPr', _W + 'tbl'):
+            break
+        subheading = output_heading_nodes.get(sibling)
+        if subheading is not None:
+            # The writer inserts numbered Heading 2 paragraphs for draft subsections.
+            # A title itself is never body text, and the original template still bounds each section.
+            if (subheading.label not in source_labels
+                    and (subheading.style_id or '').casefold() in ('heading2', 'heading 2')
+                    and _WRITTEN_SUBHEADING.match(subheading.label)):
+                continue
             break
         if sibling.tag != _W + 'p':
             continue

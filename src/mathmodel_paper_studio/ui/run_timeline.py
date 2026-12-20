@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import CaptionLabel, CardWidget, SubtitleLabel
 
 from mathmodel_paper_studio.domain.models import identifier
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_glass_tree
 from mathmodel_paper_studio.workflow.progress import ProgressKind, RunProgressEvent
 
 
@@ -88,6 +89,7 @@ class RunTimelineWidget(QWidget):
 
         self.filter_combo.currentIndexChanged.connect(self._rebuild_event_list)
         self.event_list.currentItemChanged.connect(self._show_selected_detail)
+        apply_harmony_glass_tree(self)
 
     @property
     def run_id(self):

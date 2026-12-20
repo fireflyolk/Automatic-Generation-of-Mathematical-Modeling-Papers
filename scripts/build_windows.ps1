@@ -11,16 +11,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $projectParent = Split-Path -Parent $projectRoot
-if ([IO.Path]::GetPathRoot($projectRoot) -ne 'F:\' -or (Split-Path -Leaf $projectParent) -ne 'worktrees') {
-    throw 'Project root must be a worktree below the approved F: workspace.'
+if ([IO.Path]::GetPathRoot($projectRoot) -ne 'F:\') {
+    throw 'Project root must be below the approved F: workspace.'
 }
-$approvedRoot = Split-Path -Parent $projectParent
-$taskTemp = if ($TaskTemp) { $TaskTemp } else { Join-Path $approvedRoot 'tmp\mathmodel-paper-studio-fluent-20261017' }
+$approvedRoot = if ((Split-Path -Leaf $projectParent) -eq 'worktrees') { Split-Path -Parent $projectParent } else { $projectParent }
+$taskTemp = if ($TaskTemp) { $TaskTemp } else { Join-Path $approvedRoot 'tmp\build-work' }
 if (!$ComputationRuntimeRoot) {
-    $ComputationRuntimeRoot = Join-Path $approvedRoot 'downloads\mathmodel-paper-studio-sandbox-20261018\computation-runtime-final'
+    $ComputationRuntimeRoot = Join-Path $approvedRoot 'runtime\computation-runtime'
 }
 if (!$BuildRoot) { $BuildRoot = Join-Path $taskTemp 'build' }
-if (!$OutputRoot) { $OutputRoot = Join-Path $approvedRoot 'downloads\mathmodel-paper-studio-fluent-20261017\release' }
+if (!$OutputRoot) { $OutputRoot = Join-Path $approvedRoot 'release' }
 if (!$PythonPath) { $PythonPath = Join-Path $projectRoot '.venv\Scripts\python.exe' }
 $verifier = Join-Path $PSScriptRoot 'verify_f_drive_outputs.py'
 function Get-ValidatedFPath([string]$candidate, [switch]$RequireFile) {

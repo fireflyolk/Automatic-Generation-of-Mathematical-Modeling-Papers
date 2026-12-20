@@ -147,6 +147,14 @@ class FakeProvider:
         return json.dumps(value, ensure_ascii=False)
 
 
+class DeepSeekFakeProvider(FakeProvider):
+    """Offline DeepSeek contract double; never opens a network connection."""
+
+    def prepare_scope(self, context, prompt):
+        return SimpleNamespace(provider='DeepSeek', stage=context.stage.value,
+                               billable=True, tools_enabled=False)
+
+
 
 class ProgressFakeProvider(FakeProvider):
     def generate_with_progress(self, context, prompt, cancel_event=None, *, event_callback):
@@ -300,7 +308,9 @@ class OutputContractFailureComputation(FakeComputation):
                                       'execution_started': True, 'exit_code': 0,
                                       'blocked_reason': 'declared CSV/PNG output validation failed',
                                       'failure_summary': ExecutionFailureSummary(
-                                          'OutputValidationError', None, None)})
+                                          'OutputValidationError', None, None,
+                                          validation_issues=(
+                                              f'缺少必需工件：{expected_outputs[0].relative_path}',))})
         self.status = StageStatus.COMPLETED
         return super().run(layout, source, input_files=input_files,
                            deterministic_seed=deterministic_seed, attempt=attempt,
@@ -433,6 +443,43 @@ class LiveWorkflowTests(unittest.TestCase):
             self.assertEqual(content, path.read_bytes())
         for artifact in state.artifacts:
             self.assertEqual(artifact.sha256, hashlib.sha256((self.project_root / artifact.relative_path).read_bytes()).hexdigest())
+
+    def test_codex_and_deepseek_offline_adapters_complete_all_nine_stages(self):
+        for provider in (Provider.CODEX, Provider.DEEPSEEK):
+            with self.subTest(provider=provider.value):
+                run_id = f'run-{provider.value}-complete'
+                self.run = Run(run_id, self.project.project_id, provider,
+                               RunStatus.CREATED, f'90_runs/{run_id}')
+                self.runs.add(self.run)
+                self.runner = FakeComputation()
+                client = (FakeProvider() if provider is Provider.CODEX
+                          else DeepSeekFakeProvider())
+                status = ProviderStatus(
+                    provider, 'offline-fixture', 'test', True, None,
+                    'offline fixture only',
+                    AdapterCapabilities(
+                        streaming=True, cancellation=True,
+                        filesystem_confinement=True,
+                        network_behavior='provider_transport_only',
+                        credential_inheritance='process_memory_only',
+                        tool_profile=('text_only_no_environment'
+                                      if provider is Provider.CODEX else 'api_no_tools'),
+                    ),
+                    True,
+                )
+                engine = self.engine(provider_client=client, computation_runner=self.runner,
+                                     provider_status=status)
+
+                state = self.start(engine)
+
+                self.assertEqual(RunStatus.COMPLETED, state.status, state.diagnostics)
+                self.assertEqual(list(WORKFLOW_STAGES), [item.stage for item in state.stage_records])
+                self.assertEqual(1, len(self.runner.calls))
+                self.assertTrue({'script', 'table', 'figure', 'paper', 'validation'} <= {
+                    item.kind for item in state.artifacts
+                })
+                for path, content in self.originals.items():
+                    self.assertEqual(content, path.read_bytes())
 
     def test_docx_data_profile_extracts_text_but_persists_only_metadata(self):
         document = write_fixture(self.root / 'observations.docx')
@@ -604,6 +651,54 @@ class LiveWorkflowTests(unittest.TestCase):
         self.assertEqual(Stage.CALCULATION, state.next_stage)
         self.assertNotIn(Stage.PAPER_DRAFTING, [call[0] for call in self.provider.calls])
 
+    def test_resuming_interrupted_calculation_leaves_old_attempt_artifacts_untouched(self):
+        uncommitted = (
+            '30_src/generated.py',
+            '40_results/execution-v0002.json',
+            '40_results/calc-0003/metrics.csv',
+            '50_figures/calc-0004/plot.png',
+        )
+
+        class InterruptedComputation(FakeComputation):
+            def run(self, layout, source, **kwargs):
+                for relative_path in uncommitted:
+                    _atomic_create(layout.path_for(relative_path), b'interrupted')
+                raise SystemExit('interrupted calculation')
+
+        with self.assertRaises(SystemExit):
+            self.start(self.engine(computation_runner=InterruptedComputation()))
+        runner = FakeComputation()
+        state = self.engine(computation_runner=runner).resume(
+            self.run.run_id, self.sources, tuple(item.source_id for item in self.sources))
+
+        self.assertEqual(RunStatus.COMPLETED, state.status, state.diagnostics)
+        _, _, _, attempt, _, outputs = runner.calls[0]
+        self.assertEqual(4, attempt)
+        self.assertTrue(all('/calc-0005/' in item.relative_path for item in outputs))
+        run_root = self.project_root / self.run.relative_path
+        for relative_path in uncommitted:
+            self.assertEqual(b'interrupted', (run_root / relative_path).read_bytes())
+
+    def test_code_repair_skips_old_attempt_without_using_repair_budget(self):
+        class FailWithOccupiedRepairSlot(FailOnceComputation):
+            def run(self, layout, source, **kwargs):
+                outcome = super().run(layout, source, **kwargs)
+                if kwargs['attempt'] == 0:
+                    _atomic_create(layout.path_for('30_src/generated-v0002.py'), b'interrupted')
+                return outcome
+
+        runner = FailWithOccupiedRepairSlot()
+        state = self.start(self.engine(provider_client=RepairingProvider(), computation_runner=runner))
+
+        self.assertEqual(RunStatus.COMPLETED, state.status, state.diagnostics)
+        self.assertEqual([0, 2], [call[3] for call in runner.calls])
+        calculation = next(item for item in state.artifacts
+                           if item.stage is Stage.CALCULATION
+                           and Path(item.relative_path).name == 'calculation.json')
+        manifest = json.loads((self.project_root / calculation.relative_path).read_text('utf-8'))
+        self.assertEqual(1, manifest['repair_attempt_count'])
+        self.assertEqual(2, manifest['calculation_attempt'])
+
     def test_generated_code_failure_gets_one_bounded_repair_and_finishes_workflow(self):
         provider = RepairingProvider()
         runner = FailOnceComputation()
@@ -650,6 +745,33 @@ class LiveWorkflowTests(unittest.TestCase):
         code_calls = [prompt for stage, prompt, _ in provider.calls if stage is Stage.CODE_GENERATION]
         self.assertEqual(2, len(code_calls))
         self.assertIn('OutputValidationError', code_calls[1])
+        repair_payload = FakeProvider._prompt_payload(code_calls[1])
+        validation_issues = repair_payload['repair_request']['safe_execution_diagnostic']['validation_issues']
+        self.assertEqual(1, len(validation_issues))
+        self.assertTrue(validation_issues[0].startswith('缺少必需工件：40_results/calc-'))
+
+    def test_comment_only_repair_is_rejected_before_sandbox_execution(self):
+        class CommentOnlyRepairProvider(RepairingProvider):
+            def generate(self, context, prompt, cancel_event=None):
+                if context.stage is Stage.CODE_GENERATION and context.attempt > 0:
+                    self.calls.append((context.stage, prompt, cancel_event))
+                    return json.dumps({'source': '# No repair applied.\n',
+                                       'outputs': self.declared_outputs}, ensure_ascii=False)
+                return super().generate(context, prompt, cancel_event=cancel_event)
+
+        provider = CommentOnlyRepairProvider()
+        runner = FailOnceComputation()
+
+        state = self.start(self.engine(provider_client=provider, computation_runner=runner))
+
+        self.assertEqual(RunStatus.PAUSED, state.status)
+        self.assertEqual([0], [call[3] for call in runner.calls])
+        self.assertEqual(2, len([call for call in provider.calls
+                                 if call[0] is Stage.CODE_GENERATION]))
+        repair_artifacts = [item for item in state.artifacts
+                            if item.stage is Stage.CALCULATION and item.kind == 'script'
+                            and Path(item.relative_path).name.startswith('generated-repair-')]
+        self.assertEqual([], repair_artifacts)
 
     def test_two_distinct_execution_failures_can_be_repaired_before_workflow_continues(self):
         provider = RepairingProvider()
@@ -924,12 +1046,16 @@ class LiveWorkflowTests(unittest.TestCase):
         self.assertIn('保留前文保留后文', document)
         self.assertNotIn('\x01', document)
 
-    def test_missing_selected_data_pauses_without_generation(self):
+    def test_problem_without_data_reaches_calculation_and_generates_paper(self):
         selected = tuple(item.source_id for item in self.sources if item.kind != 'csv')
         state = self.engine().start(self.project.project_id, self.run.run_id, self.sources, selected)
-        self.assertEqual(RunStatus.PAUSED, state.status)
-        self.assertEqual(PauseReason.MISSING_DATA, state.pause_reason)
-        self.assertFalse(self.provider.calls)
+        self.assertEqual(RunStatus.COMPLETED, state.status, state.diagnostics)
+        self.assertEqual((), self.runner.calls[0][1])
+        self.assertEqual((), self.runner.input_hashes[0])
+        code_prompt = next(prompt for stage, prompt, _ in self.provider.calls
+                           if stage is Stage.CODE_GENERATION)
+        self.assertIn('Do not invent observations', code_prompt)
+        self.assertIn('distinguish model-generated simulations from measured results', code_prompt)
 
     def test_cancelled_provider_passes_signal_and_skips_computation(self):
         event = threading.Event()

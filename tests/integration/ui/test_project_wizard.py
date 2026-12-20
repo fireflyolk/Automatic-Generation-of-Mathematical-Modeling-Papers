@@ -121,8 +121,21 @@ class ProjectWizardIntegrationTests(unittest.TestCase):
         validation = wizard.error_label.text()
         self.assertIn('项目名称', validation)
         self.assertIn('题目内容', validation)
-        self.assertIn('数据文件', validation)
+        self.assertNotIn('数据文件', validation)
         self.assertEqual((), self.repository.list_all())
+
+    def test_wizard_creates_project_with_question_and_no_data_files(self):
+        wizard = self._make_wizard()
+        wizard.title_input.setText('无附件题目')
+        wizard.problem_input.setPlainText('建立模型并求解。')
+        created = QSignalSpy(wizard.project_created)
+        wizard.show()
+        self.assertTrue(wizard.create_button.isEnabled())
+        QTest.mouseClick(wizard.create_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(wait_for_signal(created, 30000), wizard.error_label.text())
+        project_root = self.paths.root / created.at(0)[0].relative_path
+        manifest = json.loads((project_root / '00_inputs/manifest-v0001.json').read_text('utf-8'))
+        self.assertEqual(['problem'], [item['record']['kind'] for item in manifest['sources']])
 
     def test_docx_can_be_selected_as_data_without_becoming_the_word_template(self):
         wizard = self._make_wizard()

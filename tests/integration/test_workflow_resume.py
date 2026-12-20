@@ -301,6 +301,96 @@ class WorkflowResumeTests(unittest.TestCase):
 
         self.assertEqual(original_payload, checkpoint_path.read_bytes())
         self.assertEqual(run.checkpoint_sha256, self.runs.get(self.run.run_id).checkpoint_sha256)
+
+    def test_concurrent_resume_leaves_the_active_checkpoint_and_stage_alone(self):
+        fixture = self
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        first_results = []
+        first_errors = []
+
+        class SlowEngine(FakeWorkflowEngine):
+            def _execute_stage(self, context, artifact_directory, cancel_event=None):
+                if context.stage is Stage.PREFLIGHT:
+                    first_entered.set()
+                    if not release_first.wait(10):
+                        raise RuntimeError('test did not release first worker')
+                return super()._execute_stage(context, artifact_directory, cancel_event)
+
+        def start():
+            try:
+                first_results.append(SlowEngine(fixture.paths, fixture.projects, fixture.runs).start(
+                    fixture.project.project_id, fixture.run.run_id, fixture.sources, fixture.selected))
+            except Exception as exc:
+                first_errors.append(exc)
+
+        worker = threading.Thread(target=start)
+        worker.start()
+        try:
+            self.assertTrue(first_entered.wait(5))
+            before = self.runs.get(self.run.run_id)
+            other = FakeWorkflowEngine(self.paths, self.projects, self.runs)
+            with self.assertRaisesRegex(RuntimeError, '其他窗口'):
+                other.resume(self.run.run_id, self.sources, self.selected)
+            self.assertEqual(before, self.runs.get(self.run.run_id))
+            self.assertEqual([], other.events)
+            code = (
+                'import sys\n'
+                'from mathmodel_paper_studio.workflow.run_guard import exclusive_run, WorkflowRunBusyError\n'
+                'try:\n'
+                '    with exclusive_run(sys.argv[1], sys.argv[2]): pass\n'
+                'except WorkflowRunBusyError:\n'
+                '    sys.exit(73)\n'
+            )
+            worktree = Path(__file__).resolve().parents[2]
+            env = dict(os.environ, PYTHONPATH=str(worktree / 'src'))
+            other_process = subprocess.run(
+                [sys.executable, '-B', '-c', code, str(self.paths.root), self.run.run_id],
+                cwd=worktree, env=env, capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(73, other_process.returncode, other_process.stderr)
+        finally:
+            release_first.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([], first_errors)
+        self.assertEqual(RunStatus.COMPLETED, first_results[0].status)
+
+    def test_restart_preserves_abandoned_delivery_and_continues_in_fresh_directory(self):
+        class StoppedDuringStage(FakeWorkflowEngine):
+            def _execute_stage(self, context, artifact_directory, cancel_event=None):
+                (artifact_directory / 'uncommitted.txt').write_bytes(b'partial')
+                raise SystemExit('stopped before the stage could commit')
+
+        first = StoppedDuringStage(self.paths, self.projects, self.runs)
+        with self.assertRaises(SystemExit):
+            first.start(self.project.project_id, self.run.run_id, self.sources, self.selected)
+        layout = RunArtifactLayout(self.paths, self.project, self.runs.get(self.run.run_id))
+        old_dir = layout.path_for('stages/preflight/attempt-00-delivery-000002')
+        layout.path_for('checkpoint-v000002.json').write_bytes(b'unindexed checkpoint')
+        resumed = FakeWorkflowEngine(self.paths, self.projects, self.runs)
+
+        final = resumed.resume(self.run.run_id, self.sources, self.selected)
+
+        self.assertEqual(RunStatus.COMPLETED, final.status)
+        self.assertEqual(b'partial', (old_dir / 'uncommitted.txt').read_bytes())
+        self.assertEqual(b'unindexed checkpoint', layout.path_for('checkpoint-v000002.json').read_bytes())
+        self.assertEqual(list(WORKFLOW_STAGES), [stage for stage, _ in resumed.events])
+
+    def test_cancel_skips_an_abandoned_next_checkpoint_version(self):
+        engine = FakeWorkflowEngine(self.paths, self.projects, self.runs, crash_after=1)
+        with self.assertRaises(SystemExit):
+            engine.start(self.project.project_id, self.run.run_id, self.sources, self.selected)
+        layout = RunArtifactLayout(self.paths, self.project, self.runs.get(self.run.run_id))
+        abandoned = layout.path_for('checkpoint-v000003.json')
+        abandoned.write_bytes(b'unindexed checkpoint')
+
+        cancelled = engine.cancel(self.run.run_id)
+
+        self.assertEqual(RunStatus.CANCELLED, cancelled.status)
+        self.assertEqual(4, cancelled.generation)
+        self.assertEqual(b'unindexed checkpoint', abandoned.read_bytes())
+
     def test_checkpoint_compare_and_set_rejects_stale_hash_and_illegal_transition(self):
         engine = FakeWorkflowEngine(self.paths, self.projects, self.runs, responses={
             Stage.PREFLIGHT: [(StageStatus.PAUSED, PauseReason.AUTH_REQUIRED)]

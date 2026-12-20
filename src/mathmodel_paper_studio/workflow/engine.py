@@ -1,6 +1,8 @@
+from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import threading
 
 from mathmodel_paper_studio.bootstrap.paths import AppPaths, validate_managed_path
@@ -8,13 +10,14 @@ from mathmodel_paper_studio.domain.models import Project, Run, RunStatus, Stage,
 from mathmodel_paper_studio.execution.python_runner import RunArtifactLayout
 from mathmodel_paper_studio.storage.repositories import ProjectRepository, RecordConflictError, RunRepository
 from mathmodel_paper_studio.workflow.checkpoint import (
-    CheckpointRecoveryError, CheckpointStore,
+    CheckpointConflictError, CheckpointRecoveryError, CheckpointStore,
 )
 from mathmodel_paper_studio.workflow.context_builder import ContextBuilder, ContextInputError, StageContext
 from mathmodel_paper_studio.workflow.retry_policy import RetryPolicy
 from mathmodel_paper_studio.workflow.progress import ProgressKind, RunProgressReporter
+from mathmodel_paper_studio.workflow.run_guard import exclusive_run
 from mathmodel_paper_studio.workflow.stages import (
-    ArtifactDigest, PauseReason, StageOutput, StageResult, WorkflowState,
+    ArtifactDigest, PauseReason, StageOutput, StageResult, WORKFLOW_STAGES, WorkflowState,
 )
 
 _MAX_OUTPUTS_PER_STAGE = 32
@@ -46,8 +49,14 @@ class WorkflowEngine:
 
     def start(self, project_id: str, run_id: str, sources, selected_source_ids,
               *, cancel_event: threading.Event | None = None,
+              pause_event: threading.Event | None = None,
               progress: RunProgressReporter | None = None) -> WorkflowState:
+        return self._operate(run_id, self._start, project_id, run_id, sources, selected_source_ids,
+                             cancel_event, pause_event, progress)
+
+    def _start(self, project_id, run_id, sources, selected_source_ids, cancel_event, pause_event, progress):
         self._validate_cancel_event(cancel_event)
+        self._validate_cancel_event(pause_event)
         self._validate_progress(progress, run_id)
         project, run = self._records(project_id, run_id)
         if run.status is RunStatus.CREATED:
@@ -65,14 +74,22 @@ class WorkflowEngine:
             state = self._recover_or_pause(run, store)
             if run.status in (RunStatus.PAUSED, RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.FAILED):
                 return state
+            state = self._prepare_resume(layout, store, state)
         self._emit_progress(progress, ProgressKind.RUN_STARTED, '运行已启动')
         return self._drive(project, run_id, sources, selected_source_ids,
-                           layout, store, state, cancel_event, progress)
+                           layout, store, state, cancel_event, progress, pause_event=pause_event)
 
     def resume(self, run_id: str, sources, selected_source_ids,
                *, cancel_event: threading.Event | None = None,
-               progress: RunProgressReporter | None = None) -> WorkflowState:
+               pause_event: threading.Event | None = None,
+               progress: RunProgressReporter | None = None,
+               expected_stage: Stage | None = None) -> WorkflowState:
+        return self._operate(run_id, self._resume, run_id, sources, selected_source_ids,
+                             cancel_event, pause_event, progress, expected_stage)
+
+    def _resume(self, run_id, sources, selected_source_ids, cancel_event, pause_event, progress, expected_stage):
         self._validate_cancel_event(cancel_event)
+        self._validate_cancel_event(pause_event)
         run = self.runs.get(run_id)
         if run is None:
             raise ValueError('运行记录不存在。')
@@ -85,14 +102,125 @@ class WorkflowEngine:
         state = self._recover_or_pause(run, store)
         if state.status in (RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.FAILED):
             return state
-        if state.status is RunStatus.PAUSED:
-            state = state.resume()
-            self._persist(store, state)
+        if expected_stage is not None and state.next_stage is not expected_stage:
+            raise ValueError('检查点的下一阶段已变化，请刷新运行记录。')
+        state = self._prepare_resume(layout, store, state)
         self._emit_progress(progress, ProgressKind.RUN_STARTED, '运行已恢复')
         return self._drive(project, run_id, sources, selected_source_ids,
-                           layout, store, state, cancel_event, progress)
+                           layout, store, state, cancel_event, progress, pause_event=pause_event)
+
+    def continue_from_checkpoint(
+        self,
+        previous_run_id: str,
+        new_run: Run,
+        sources,
+        selected_source_ids,
+        *,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        progress: RunProgressReporter | None = None,
+    ) -> WorkflowState:
+        """Carry forward all verified completed stage artifacts from an older cancelled/failed run."""
+        return self._operate(
+            new_run.run_id,
+            self._continue_from_checkpoint,
+            previous_run_id,
+            new_run,
+            sources,
+            selected_source_ids,
+            cancel_event,
+            pause_event,
+            progress,
+        )
+
+    def _continue_from_checkpoint(
+        self,
+        previous_run_id,
+        new_run,
+        sources,
+        selected_source_ids,
+        cancel_event,
+        pause_event,
+        progress,
+    ):
+        self._validate_cancel_event(cancel_event)
+        self._validate_cancel_event(pause_event)
+        self._validate_progress(progress, new_run.run_id)
+        old_run = self.runs.get(previous_run_id)
+        if old_run is None or old_run.project_id != new_run.project_id:
+            raise ValueError('历史运行记录不存在或不属于当前项目。')
+        project = self.projects.get(new_run.project_id)
+        if project is None:
+            raise ValueError('项目不存在。')
+        old_layout = RunArtifactLayout(self.paths, project, old_run)
+        old_state = CheckpointStore(old_layout, self.runs).recover(old_run)
+        if old_state.next_stage is None:
+            return old_state
+
+        if self.runs.get(new_run.run_id) is None:
+            self.runs.add(new_run)
+        new_layout = RunArtifactLayout.create(self.paths, project, new_run)
+        old_prefix = old_run.relative_path + '/'
+        new_prefix = new_run.relative_path + '/'
+        # Copy verified run subdirectories (30_src, 40_results, 50_figures, 60_paper, stages)
+        for subdir in ('30_src', '40_results', '50_figures', '60_paper', 'stages'):
+            src_dir = old_layout.root / subdir
+            if src_dir.is_dir():
+                dst_dir = new_layout.root / subdir
+                shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                validate_managed_path(dst_dir)
+
+        completed_stages = {
+            rec.stage for rec in old_state.stage_records
+            if rec.status is StageStatus.COMPLETED
+        }
+        new_artifacts = []
+        for art in old_state.artifacts:
+            if art.stage not in completed_stages:
+                continue
+            rel_tail = art.relative_path[len(old_prefix):] if art.relative_path.startswith(old_prefix) else art.relative_path
+            target_path = new_layout.path_for(rel_tail)
+            if not target_path.is_file():
+                continue
+            new_artifacts.append(replace(
+                art,
+                relative_path=new_prefix + rel_tail,
+            ))
+        completed_records = tuple(
+            replace(rec, run_id=new_run.run_id)
+            for rec in old_state.stage_records
+            if rec.status is StageStatus.COMPLETED
+        )
+        # Recompute exact next_stage as the first stage not yet completed
+        next_stage = next((s for s in WORKFLOW_STAGES if s not in completed_stages), None)
+        if next_stage is None:
+            return old_state
+        initial_state = WorkflowState(
+            run_id=new_run.run_id,
+            project_id=new_run.project_id,
+            provider=new_run.provider,
+            status=RunStatus.RUNNING,
+            next_stage=next_stage,
+            next_attempt=0,
+            generation=max(1, old_state.generation + 1),
+            repair_cycle=0,
+            stage_records=completed_records,
+            artifacts=tuple(new_artifacts),
+            pause_reason=None,
+            diagnostics=(f'已继承前次运行已完成的 {len(completed_stages)} 个阶段产物，从 {next_stage.value} 继续。',),
+        )
+        store = CheckpointStore(new_layout, self.runs)
+        store.persist(initial_state, new_run)
+        self._emit_progress(progress, ProgressKind.RUN_STARTED, '已从历史断点接续运行')
+        return self._drive(
+            project, new_run.run_id, sources, selected_source_ids,
+            new_layout, store, initial_state, cancel_event, progress, pause_event=pause_event,
+        )
 
     def cancel(self, run_id: str, *, progress: RunProgressReporter | None = None) -> WorkflowState | None:
+        return self._operate(run_id, self._cancel, run_id, progress)
+
+    def _cancel(self, run_id, progress):
         run = self.runs.get(run_id)
         if run is None:
             raise ValueError('运行记录不存在。')
@@ -109,16 +237,59 @@ class WorkflowEngine:
         try:
             state = store.recover(run)
         except CheckpointRecoveryError:
-            if run.status in (RunStatus.RUNNING, RunStatus.PAUSED):
-                self.runs.update(run.transition(RunStatus.CANCELLED), expected_status=run.status)
+            if run.status in (RunStatus.RUNNING, RunStatus.PAUSED) and run.checkpoint_sha256:
+                self._update_unreadable_run(run, RunStatus.CANCELLED)
                 self._emit_progress(progress, ProgressKind.RUN_CANCELLED, '运行已取消')
             return None
         if state.status in (RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.FAILED):
             return state
         cancelled = state.cancel()
+        for offset in range(1024):
+            generation = cancelled.generation + offset
+            if not layout.path_for(f'checkpoint-v{generation:06d}.json').exists():
+                cancelled = replace(cancelled, generation=generation)
+                break
+        else:
+            raise CheckpointConflictError('未找到可写入取消记录的新检查点版本。')
         self._persist(store, cancelled)
         self._emit_progress(progress, ProgressKind.RUN_CANCELLED, '运行已取消')
         return cancelled
+
+    def _operate(self, run_id, operation, *args):
+        with exclusive_run(self.paths.root, run_id):
+            original = self.runs.get(run_id)
+            try:
+                return operation(*args)
+            except (CheckpointConflictError, RecordConflictError):
+                # An older desktop process may have committed a newer state
+                # without taking the mutex. Display it only after verification.
+                current = self.runs.get(run_id)
+                if (current is not None and current != original
+                        and current.status in (RunStatus.PAUSED, RunStatus.COMPLETED,
+                                               RunStatus.CANCELLED, RunStatus.FAILED)):
+                    project = self.projects.get(current.project_id)
+                    if project is not None:
+                        layout = RunArtifactLayout(self.paths, project, current)
+                        return CheckpointStore(layout, self.runs).recover(current)
+                raise
+
+    def _prepare_resume(self, layout, store, state):
+        resumed = state.resume() if state.status is RunStatus.PAUSED else state
+        for offset in range(1024):
+            generation = resumed.generation + offset
+            next_checkpoint = layout.path_for(f'checkpoint-v{generation + 1:06d}.json')
+            stage_dir = layout.path_for(self._stage_directory(
+                resumed.next_stage, resumed.next_attempt, generation + 1))
+            if next_checkpoint.exists() or stage_dir.exists():
+                continue
+            if generation != state.generation:
+                checkpoint = layout.path_for(f'checkpoint-v{generation:06d}.json')
+                if checkpoint.exists():
+                    continue
+                resumed = replace(resumed, generation=generation)
+                self._persist(store, resumed)
+            return resumed
+        raise CheckpointConflictError('运行留有过多未提交的检查点或阶段产物，未覆盖原有文件。')
 
     def reconcile_duplicate_delivery(self, run_id: str, result: StageResult) -> WorkflowState:
         """Accept an exact replay of a committed stage event without writing outputs again."""
@@ -223,22 +394,32 @@ class WorkflowEngine:
         try:
             return store.recover(run)
         except CheckpointRecoveryError:
-            if run.status is RunStatus.RUNNING:
-                self.runs.update(run.transition(RunStatus.PAUSED), expected_status=RunStatus.RUNNING)
+            if run.status is RunStatus.RUNNING and run.checkpoint_sha256:
+                self._update_unreadable_run(run, RunStatus.PAUSED)
             raise
 
+    def _update_unreadable_run(self, run, status):
+        self.runs.commit_checkpoint(run.run_id, run.checkpoint_sha256,
+                                    expected_status=run.status,
+                                    expected_checkpoint_sha256=run.checkpoint_sha256,
+                                    target_status=status)
+
     def _persist(self, store: CheckpointStore, state: WorkflowState) -> None:
-        current = self.runs.get(state.run_id)
-        if current is None:
-            raise RecordConflictError('运行记录已删除。')
-        store.persist(state, current)
+        store.persist(state, store.committed_run)
+
+    @staticmethod
+    def _stage_directory(stage, attempt, delivery):
+        return f'stages/{stage.value}/attempt-{attempt:02d}-delivery-{delivery:06d}'
 
     def _drive(self, project: Project, run_id: str, sources, selected_source_ids,
                layout: RunArtifactLayout, store: CheckpointStore, state: WorkflowState,
                cancel_event: threading.Event | None,
-               progress: RunProgressReporter | None = None) -> WorkflowState:
+               progress: RunProgressReporter | None = None,
+               *, pause_event: threading.Event | None = None) -> WorkflowState:
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError('取消信号类型无效。')
+        if pause_event is not None and not isinstance(pause_event, threading.Event):
+            raise TypeError('暂停信号类型无效。')
         try:
             builder = ContextBuilder(
                 project, layout.run, layout.project_root, sources,
@@ -255,6 +436,11 @@ class WorkflowEngine:
             return state
 
         while state.status is RunStatus.RUNNING and state.next_stage is not None:
+            if pause_event is not None and pause_event.is_set():
+                state = state.pause(PauseReason.USER_PAUSED, '已保存断点并暂停，重新打开或点击“继续运行”可从当前阶段接续。')
+                self._persist(store, state)
+                self._emit_run_terminal(progress, state)
+                return state
             if cancel_event is not None and cancel_event.is_set():
                 state = state.cancel()
                 self._persist(store, state)
@@ -263,7 +449,7 @@ class WorkflowEngine:
             stage, attempt = state.next_stage, state.next_attempt
             self._emit_stage_started(progress, stage, attempt)
             delivery = state.generation + 1
-            relative_directory = f'stages/{stage.value}/attempt-{attempt:02d}-delivery-{delivery:06d}'
+            relative_directory = self._stage_directory(stage, attempt, delivery)
             try:
                 context = builder.build(stage, attempt, upstream_artifacts=state.artifacts,
                                         output_directory=layout.path_for(relative_directory))
@@ -294,6 +480,11 @@ class WorkflowEngine:
                 self._emit_run_terminal(progress, state)
                 return state
 
+            if pause_event is not None and pause_event.is_set():
+                state = state.pause(PauseReason.USER_PAUSED, '已保存断点并暂停，重新打开或点击“继续运行”可从当前阶段接续。')
+                self._persist(store, state)
+                self._emit_run_terminal(progress, state)
+                return state
             if cancel_event is not None and cancel_event.is_set():
                 result = StageResult(stage, attempt, StageStatus.CANCELLED,
                                      diagnostic='用户在阶段启动前取消。')
@@ -307,7 +498,15 @@ class WorkflowEngine:
                 except Exception as exc:
                     result = StageResult(stage, attempt, StageStatus.FAILED,
                                          diagnostic=f'阶段适配器异常：{type(exc).__name__}')
-                if cancel_event is not None and cancel_event.is_set():
+                if pause_event is not None and pause_event.is_set():
+                    if result.status is not StageStatus.COMPLETED:
+                        state = state.pause(PauseReason.USER_PAUSED, '应用关闭前已自动保存断点，可随时继续运行。')
+                        self._persist(store, state)
+                        self._emit_run_terminal(progress, state)
+                        return state
+                    # Stage completed cleanly before pause took effect: commit it below,
+                    # then the top of the loop will pause cleanly before the next stage.
+                elif cancel_event is not None and cancel_event.is_set():
                     result = StageResult(stage, attempt, StageStatus.CANCELLED,
                                          diagnostic='用户取消了当前阶段。')
 

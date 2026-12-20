@@ -9,6 +9,7 @@ from mathmodel_paper_studio.agents.codex_model_preferences import (
     CodexModelPreferenceError,
     CodexModelPreferenceStore,
 )
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_dialog, style_gradient_title
 
 
 _EFFORT_LABELS = {
@@ -45,7 +46,9 @@ class CodexModelDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
-        layout.addWidget(TitleLabel('Codex 模型与推理强度', self))
+        dialog_title = TitleLabel('Codex 模型与推理强度', self)
+        style_gradient_title(dialog_title)
+        layout.addWidget(dialog_title)
         self.disclosure_label = BodyLabel(
             '从本机 Codex 读取当前可用模型目录；此查询不发送题目或文件。', self,
         )
@@ -84,6 +87,7 @@ class CodexModelDialog(QDialog):
         self.save_button.clicked.connect(self._save_preference)
         self.cancel_button.clicked.connect(self.reject)
         self.set_loading()
+        apply_harmony_dialog(self)
 
     def set_loading(self):
         self.status_label.setText('正在读取本机 Codex 模型目录…')

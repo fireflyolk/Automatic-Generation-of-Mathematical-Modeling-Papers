@@ -104,7 +104,7 @@ if os.environ.get(_CHILD_FLAG) == '1':
             self.assertEqual(pages, tuple(window.workspace.widget(i) for i in range(4)))
 
             combo = window.settings_view.provider_combo
-            self.assertEqual([Provider.CODEX, Provider.DEEPSEEK],
+            self.assertEqual([Provider.CODEX, Provider.DEEPSEEK, Provider.AGY],
                              [combo.itemData(i) for i in range(combo.count())])
 
         def test_project_selection_looks_up_the_stored_project_id(self):

@@ -27,9 +27,9 @@ class CodexFakeProcessTests(unittest.TestCase):
         (self.project / 'out').mkdir(parents=True)
         self.scope = build_scope(self.root, ScopeManifest('s1', 'r1', Provider.CODEX, 'projects/demo',
                                  (), ('out',), (Stage.PAPER_DRAFTING,), True), Path(sys.executable),
-                                 '0.159.3', 'restricted_read_write')
+                                 '0.170.0', 'restricted_read_write')
         caps = AdapterCapabilities(True, True, True, 'provider_transport_only', 'cli_native_only', 'restricted_read_write')
-        status = ProviderStatus(Provider.CODEX, str(self.scope.executable), '0.159.3', True, None, 'test fake only', caps, True)
+        status = ProviderStatus(Provider.CODEX, str(self.scope.executable), '0.170.0', True, None, 'test fake only', caps, True)
         # Synthetic application callback authorizes this known test script only.
         # No fake probe/status is ever injected into a production adapter.
         self.gate = ScopeGate(trusted_probe=lambda scope: ProbeResult(status, True, True, True, True))
@@ -98,6 +98,6 @@ class CodexFakeProcessTests(unittest.TestCase):
     def test_profile_mismatch_blocks_and_fake_grant_does_not_enable_adapter(self):
         request, _, stream = self.configure('tool')
         self.assertEqual(list(stream)[-1].kind, EventKind.BLOCKED)
-        adapter = CodexCliAdapter(executable=str(self.scope.executable), version='0.159.3')
+        adapter = CodexCliAdapter(executable=str(self.scope.executable), version='0.170.0')
         self.assertFalse(adapter.probe().available)
         self.assertEqual(list(adapter.stream(request))[-1].kind, EventKind.BLOCKED)

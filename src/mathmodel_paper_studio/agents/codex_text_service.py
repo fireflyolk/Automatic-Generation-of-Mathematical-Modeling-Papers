@@ -51,6 +51,16 @@ class CodexScopeError(RuntimeError):
 class CodexScopeBlocked(CodexScopeError):
     """Codex attempted a host action outside the configured text-only policy."""
 
+    diagnostic_code = 'codex_blocked'
+
+
+class CodexRequestError(RuntimeError):
+    """The locally verified text request failed in the Codex transport."""
+
+    def __init__(self, diagnostic_code='codex_protocol_error'):
+        super().__init__('Codex 文本请求未完成；未校验的结果已丢弃。')
+        self.diagnostic_code = diagnostic_code
+
 
 @dataclass(frozen=True)
 class _Snapshot:
@@ -84,11 +94,12 @@ class CodexTextService:
         self.model_preferences = CodexModelPreferenceStore(paths)
         self._lock = threading.RLock()
         self._registration: _Registration | None = None
+        self._registrations: dict[str, _Registration] = {}
 
     @property
     def has_registered_scope(self) -> bool:
         with self._lock:
-            return self._registration is not None
+            return self._registration is not None or bool(self._registrations)
 
     def _install(self) -> PinnedInstallation:
         install = PinnedInstallation.locate(self.installation_root, Provider.CODEX)
@@ -270,6 +281,7 @@ class CodexTextService:
             registration = _Registration(project, run, project_root, output_root, tuple(snapshots))
             with self._lock:
                 self._registration = registration
+                self._registrations[run.run_id] = registration
             return True, (
                 '本机范围检查通过：Codex 仅会收到审核列表中的题目、所选数据摘要与阶段文本；'
                 '没有文件附件、项目执行或工作区文件工具。CLI 进程本身不受 OS 沙箱隔离。'
@@ -277,6 +289,9 @@ class CodexTextService:
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             with self._lock:
                 self._registration = None
+                run_id = getattr(run, 'run_id', None)
+                if isinstance(run_id, str):
+                    self._registrations.pop(run_id, None)
             return False, 'Codex 项目文件范围检查未通过；尚未发送项目内容。', (str(exc)[:300],)
 
     def prepare_scope(self, project, run, readable, planned_output, cancel_event=None,
@@ -291,7 +306,7 @@ class CodexTextService:
         if (not isinstance(context, StageContext) or context.provider is not Provider.CODEX):
             raise CodexScopeError('阶段上下文不是 Codex 请求。')
         with self._lock:
-            registration = self._registration
+            registration = self._registrations.get(context.run_id) or self._registration
         if (registration is None or context.run_id != registration.run.run_id
                 or context.project_id != registration.project.project_id):
             raise CodexScopeError('本次运行尚未注册所选文件范围。')
@@ -460,10 +475,12 @@ class CodexTextService:
                 )
         except CodexAppServerBlockedError as exc:
             raise CodexScopeBlocked('Codex 尝试了未授权的主机操作，文本结果已丢弃。') from exc
+        except CodexAppServerError as exc:
+            raise CodexRequestError(exc.diagnostic_code) from exc
         except (OSError, ValueError, RuntimeError) as exc:
-            raise CodexScopeError('Codex 无执行环境文本请求未通过；结果已丢弃。') from exc
+            raise CodexRequestError() from exc
         if (not self._verified_observation(result.observation)
                 or not isinstance(result.text, str) or not result.text.strip()
                 or len(result.text.encode('utf-8')) > _MAX_RESULT_BYTES):
-            raise CodexScopeError('Codex 会话策略变化或返回文本无效；结果已丢弃。')
+            raise CodexRequestError()
         return result.text

@@ -35,7 +35,7 @@ class CodexParserTests(unittest.TestCase):
 
     def test_exact_version_binding_and_single_turn_start(self):
         with self.assertRaises(ValueError):
-            CodexEventParser('r1', version='0.159.4')
+            CodexEventParser('r1', version='0.170.1')
         parser = CodexEventParser('r1')
         self.assertEqual(parser(wire('thread.started', thread_id='thread_1')), ())
         events = parser(wire('turn.started'))
@@ -180,8 +180,8 @@ class CodexParserTests(unittest.TestCase):
 class CodexDisabledAdapterTests(unittest.TestCase):
     def test_missing_unsupported_and_unverified_health_never_claim_ready_or_auth(self):
         cases = [(None, None, UnavailableReason.CLI_MISSING),
-                 ('codex.exe', '0.159.4', UnavailableReason.VERSION_UNSUPPORTED),
-                 ('codex.exe', '0.159.3', UnavailableReason.AUTH_UNVERIFIED)]
+                 ('codex.exe', '0.170.1', UnavailableReason.VERSION_UNSUPPORTED),
+                 ('codex.exe', '0.170.0', UnavailableReason.AUTH_UNVERIFIED)]
         for executable, version, reason in cases:
             with self.subTest(reason=reason):
                 adapter = CodexCliAdapter(executable=executable, version=version)
@@ -196,7 +196,7 @@ class CodexDisabledAdapterTests(unittest.TestCase):
 
     def test_production_stream_cannot_be_enabled_by_fake_hints_or_scope(self):
         request = SimpleNamespace(run_id='r1', scope=SimpleNamespace(metadata=SimpleNamespace(provider=Provider.CODEX)))
-        adapter = CodexCliAdapter(executable='codex.exe', version='0.159.3')
+        adapter = CodexCliAdapter(executable='codex.exe', version='0.170.0')
         with patch('mathmodel_paper_studio.agents.process_runner.NativeJobProcess', side_effect=AssertionError('no CLI')):
             events = list(adapter.stream(request))
             adapter.cancel('r1')

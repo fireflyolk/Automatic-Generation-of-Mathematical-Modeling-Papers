@@ -1,4 +1,4 @@
-"""Codex rust-v0.159.3 JSONL contract and constrained launch arguments.
+"""Codex rust-v0.170.0 JSONL contract and constrained launch arguments.
 
 Executable identity and native login are checked by ``NativeLiveProbe``. A text
 canary proves only transport; this module never discovers auth or a tool inventory.
@@ -7,13 +7,14 @@ from dataclasses import dataclass
 import json
 import math
 
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_VERSION
 from mathmodel_paper_studio.agents.preflight import (
     AdapterCapabilities, Provider, ProviderStatus, assess_provider,
 )
 from mathmodel_paper_studio.agents.protocol import AgentEvent, AgentRequest, EventKind
 from mathmodel_paper_studio.domain.models import identifier
 
-PROTOCOL_VERSION = '0.159.3'
+PROTOCOL_VERSION = CODEX_CLI_VERSION
 _MAX_LINE_BYTES = 65536
 _MAX_RUN_BYTES = 8 * 1024 * 1024
 _MAX_RECORDS = 4096

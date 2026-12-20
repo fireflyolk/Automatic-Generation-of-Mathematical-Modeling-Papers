@@ -134,7 +134,7 @@ class MainWindowDeepSeekConsentTests(unittest.TestCase):
         window.settings_view.provider_combo.setCurrentIndex(0)
         runtime = window.workflow.provider_client.for_provider(Provider.CODEX)
         status = ProviderStatus(
-            Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', True,
+            Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', True,
             None, '本机 no-environment 策略已验证。',
             AdapterCapabilities(True, True, True, 'provider_transport_only',
                                 'cli_native_only', 'text_only_no_environment'), True, True,
@@ -155,7 +155,7 @@ class MainWindowDeepSeekConsentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(temporary.cleanup)
         status = ProviderStatus(
-            Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', False,
+            Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', False,
             UnavailableReason.EVIDENCE_UNVERIFIED,
             'Codex 静态能力及隔离预检仍未通过。',
             AdapterCapabilities(tool_profile='text_only_no_environment'), False,
@@ -200,7 +200,7 @@ class MainWindowDeepSeekConsentTests(unittest.TestCase):
         )
         run = Run('run1', 'demo', Provider.CODEX, RunStatus.CREATED, '90_runs/run1')
         fresh_status = ProviderStatus(
-            Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', True, None,
+            Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', True, None,
             '本机 no-environment 策略已验证。',
             AdapterCapabilities(True, True, True, 'provider_transport_only',
                                 'cli_native_only', 'text_only_no_environment'), True,
@@ -242,7 +242,7 @@ class MainWindowDeepSeekConsentTests(unittest.TestCase):
                             source_path.stat().st_size, 'problem')
         run = Run('run1', 'demo', Provider.CODEX, RunStatus.CREATED, '90_runs/run1')
         failed_status = ProviderStatus(
-            Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', False,
+            Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', False,
             UnavailableReason.EVIDENCE_UNVERIFIED, '本次策略回读未通过。',
             AdapterCapabilities(tool_profile='text_only_no_environment'), False,
         )

@@ -191,9 +191,11 @@ class ContextBuilder:
         if stage in (Stage.PAPER_DRAFTING, Stage.DOCX_QA):
             allowed_kinds.add('docx')
         selected_inputs = tuple(item for item in self.selected if item.kind in allowed_kinds)
-        if stage is Stage.DATA_PROFILE and not any(
-                item.kind in ('csv', 'xlsx', 'docx_data') for item in selected_inputs):
-            raise ContextInputError(PauseReason.MISSING_DATA, '数据剖析阶段至少需要一个已选 CSV、XLSX 或 DOCX 数据副本。')
+        if stage is Stage.DATA_PROFILE and not selected_inputs:
+            problems = tuple(item for item in self.selected if item.kind == 'problem')
+            if len(problems) != 1:
+                raise ContextInputError(PauseReason.MISSING_DATA, '缺少唯一的用户题目副本。')
+            self._read_problem(problems[0])
 
         problem = None
         problem_evidence_id = None
@@ -250,6 +252,15 @@ class ContextBuilder:
         upstream = tuple(item for item in upstream_artifacts if item.stage in _ARTIFACT_INPUTS[stage])
         standard = get_default_paper_standard()
         instructions = _STAGE_INSTRUCTIONS[stage]
+        if stage not in (Stage.PREFLIGHT, Stage.DATA_PROFILE) and not any(
+                item.kind in ('csv', 'xlsx', 'docx_data') for item in selected_inputs):
+            instructions += (
+                '\nNo data attachments were selected. Use parameters explicitly provided by the problem, '
+                'clearly identified modeling assumptions, and reproducible model calculations. '
+                'Do not invent observations, experiments, measured data, or validation results; '
+                'distinguish model-generated simulations from measured results. '
+                'If essential information is unavailable, do not claim an unsupported numerical answer.'
+            )
         if stage.value in standard.stage_rules:
             instructions += '\n' + standard.guidance_for(stage)
         return StageContext(stage=stage, attempt=attempt, run_id=self.run.run_id,

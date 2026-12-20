@@ -184,8 +184,8 @@ class ProjectService:
         problem_document_metadata = self._verify_problem_document(root, manifest)
         selected = self.imports.validate_sources(sources, template)
         data_count = sum(kind != 'docx' for _path, kind in selected)
-        if not 1 <= data_count <= 32:
-            raise ValueError('项目至少保留一个数据文件，最多 32 个。')
+        if data_count > 32:
+            raise ValueError('项目数据文件最多 32 个。')
         sheets = self._preserved_xlsx_sheets(root, manifest, selected)
 
         next_revision = self._next_revision(root, revision)

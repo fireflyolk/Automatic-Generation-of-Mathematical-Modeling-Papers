@@ -1,3 +1,4 @@
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -82,6 +83,7 @@ class CheckpointStore:
             raise ValueError('检查点和 SQLite 必须使用同一 F: 应用目录。')
         self.layout = layout
         self.repository = repository
+        self.committed_run = layout.run
 
     def persist(self, state: WorkflowState, current_run: Run) -> str:
         if not isinstance(state, WorkflowState) or not isinstance(current_run, Run):
@@ -112,6 +114,7 @@ class CheckpointStore:
         except RecordConflictError:
             # The unreferenced version is intentionally retained. Recovery follows only the SQLite hash.
             raise
+        self.committed_run = replace(current_run, status=state.status, checkpoint_sha256=digest)
         return digest
 
     def recover(self, run: Run) -> WorkflowState:

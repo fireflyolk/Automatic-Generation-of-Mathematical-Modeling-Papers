@@ -88,6 +88,7 @@ class ProjectEditorDialogTests(unittest.TestCase):
                    return_value=([str(self.replacement)], '数据文件')):
             QTest.mouseClick(dialog.add_file_button, Qt.MouseButton.LeftButton)
         self.assertEqual(2, len(dialog.source_files))
+
         QTest.mouseClick(dialog.undo_button, Qt.MouseButton.LeftButton)
         self.assertEqual((self.project_root / self.sources[1].relative_path,), dialog.source_files)
         QTest.mouseClick(dialog.redo_button, Qt.MouseButton.LeftButton)
@@ -106,6 +107,17 @@ class ProjectEditorDialogTests(unittest.TestCase):
         self.assertEqual(1, len(dialog.source_files))
         QTest.mouseClick(dialog.undo_button, Qt.MouseButton.LeftButton)
         self.assertEqual(2, len(dialog.source_files))
+
+    def test_editor_can_remove_last_data_file_and_save(self):
+        dialog = self._dialog()
+        dialog.show()
+        dialog.file_list.setCurrentRow(0)
+        QTest.mouseClick(dialog.remove_file_button, Qt.MouseButton.LeftButton)
+        self.assertEqual((), dialog.source_files)
+        saved = QSignalSpy(dialog.revision_saved)
+        QTest.mouseClick(dialog.save_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(wait_for_signal(saved, 30000), dialog.status_label.text())
+        self.assertEqual([2], saved.at(0))
 
     def test_cancel_discards_edits_and_save_commits_new_revision(self):
         dialog = self._dialog()

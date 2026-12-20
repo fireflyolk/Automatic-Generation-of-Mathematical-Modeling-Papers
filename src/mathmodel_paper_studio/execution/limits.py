@@ -3,6 +3,10 @@ from dataclasses import dataclass
 import math
 
 
+# Shared declaration bound for result files accepted by the workflow and sandbox.
+MAX_CALCULATION_OUTPUTS = 36
+
+
 @dataclass(frozen=True)
 class ComputationLimits:
     wall_seconds: float = 300.0

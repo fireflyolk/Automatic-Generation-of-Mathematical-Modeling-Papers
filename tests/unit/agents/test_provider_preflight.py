@@ -26,7 +26,7 @@ def fake_report(provider="codex", scenario="healthy"):
 def status(provider="codex", scenario="healthy", **overrides):
     args = dict(
         executable=str(ROOT / "tests" / "fixtures" / "cli" / f"fake_{provider}.py"),
-        version="0.159.3" if provider == "codex" else "2.1.291",
+        version="0.170.0" if provider == "codex" else "2.1.291",
         authenticated=True, capability_report=fake_report(provider, scenario),
         evidence_verified=True,
     )

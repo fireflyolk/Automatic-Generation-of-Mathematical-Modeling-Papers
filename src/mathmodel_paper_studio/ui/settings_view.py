@@ -6,6 +6,7 @@ from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ComboBox, TitleL
 from mathmodel_paper_studio.agents.preflight import (
     AdapterCapabilities, Provider, ProviderStatus, UnavailableReason,
 )
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_VERSION
 from mathmodel_paper_studio.agents.codex_model_preferences import (
     CodexModelPreference,
     CodexModelPreferenceError,
@@ -18,11 +19,21 @@ from mathmodel_paper_studio.agents.deepseek_model_preferences import (
     DeepSeekModelPreferenceError,
     DeepSeekModelPreferenceStore,
 )
+from mathmodel_paper_studio.agents.agy_model_preferences import (
+    AgyModelPreference,
+    AgyModelPreferenceError,
+    AgyModelPreferenceStore,
+)
 from mathmodel_paper_studio.agents.providers.deepseek_api import DeepSeekApiClient
 from mathmodel_paper_studio.bootstrap.paths import AppPaths
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_glass_tree, style_gradient_title
 
-_VISIBLE_PROVIDERS = (Provider.CODEX, Provider.DEEPSEEK)
-_LABELS = {Provider.CODEX: 'Codex', Provider.DEEPSEEK: 'DeepSeek API'}
+_VISIBLE_PROVIDERS = (Provider.CODEX, Provider.DEEPSEEK, Provider.AGY)
+_LABELS = {
+    Provider.CODEX: 'Codex',
+    Provider.DEEPSEEK: 'DeepSeek API',
+    Provider.AGY: 'Antigravity (AGY)',
+}
 _CODEX_PROFILE = 'text_only_no_environment'
 
 
@@ -31,7 +42,7 @@ def _codex_policy_ready(status):
         return False
     caps = status.capabilities
     return bool(
-        status.available and status.evidence_verified and status.version == '0.159.3'
+        status.available and status.evidence_verified and status.version == CODEX_CLI_VERSION
         and caps.streaming and caps.cancellation and caps.filesystem_confinement
         and caps.network_behavior == 'provider_transport_only'
         and caps.credential_inheritance == 'cli_native_only'
@@ -42,6 +53,12 @@ def _codex_policy_ready(status):
 def _unverified_status(provider):
     if provider is Provider.DEEPSEEK:
         return DeepSeekApiClient().probe()
+    if provider is Provider.AGY:
+        return ProviderStatus(
+            provider, None, None, False, UnavailableReason.CAPABILITIES_UNVERIFIED,
+            '尚未检查本机 Antigravity (AGY) CLI；点击「验证 AGY 文本连接」即可完成检测。',
+            AdapterCapabilities(), False,
+        )
     return ProviderStatus(
         provider, None, None, False, UnavailableReason.CAPABILITIES_UNVERIFIED,
         'Codex 尚未完成本次完整能力及隔离预检；自动运行保持关闭。仅登录状态不代表预检通过。',
@@ -54,9 +71,12 @@ class SettingsView(QWidget):
     codex_connection_test_requested = Signal()
     codex_model_settings_requested = Signal()
     deepseek_model_settings_requested = Signal()
+    agy_connection_test_requested = Signal()
+    agy_model_settings_requested = Signal()
 
     def __init__(self, paths: AppPaths, provider_statuses=None, parent=None,
-                 codex_model_preferences=None, deepseek_model_preferences=None):
+                 codex_model_preferences=None, deepseek_model_preferences=None,
+                 agy_model_preferences=None):
         super().__init__(parent)
         if not isinstance(paths, AppPaths):
             raise TypeError('设置页需要 AppPaths。')
@@ -77,8 +97,19 @@ class SettingsView(QWidget):
         except DeepSeekModelPreferenceError:
             self._deepseek_model_preference = None
             self._deepseek_model_preference_error = True
+        self.agy_model_preferences = (
+            agy_model_preferences or AgyModelPreferenceStore(paths)
+        )
+        try:
+            self._agy_model_preference = self.agy_model_preferences.load()
+            self._agy_model_preference_error = False
+        except AgyModelPreferenceError:
+            self._agy_model_preference = None
+            self._agy_model_preference_error = True
         self._codex_connection_text = '本机 CLI 检查尚未执行；模型请求未发起。'
         self._codex_probe_pending = False
+        self._agy_connection_text = '本机 AGY CLI 检查尚未执行；模型请求未发起。'
+        self._agy_probe_pending = False
         self._statuses = {provider: _unverified_status(provider) for provider in _VISIBLE_PROVIDERS}
         if provider_statuses is not None:
             for status in provider_statuses:
@@ -89,8 +120,12 @@ class SettingsView(QWidget):
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 14, 20, 14)
+        layout.setSpacing(10)
+        settings_title = TitleLabel('系统设置', self)
+        settings_title.setObjectName('settingsPageTitle')
+        style_gradient_title(settings_title)
+        layout.addWidget(settings_title)
 
         scroll = QScrollArea(self)
         scroll.setObjectName('settingsScrollArea')
@@ -147,6 +182,18 @@ class SettingsView(QWidget):
         self.deepseek_model_summary = CaptionLabel(provider_card)
         self.deepseek_model_summary.setObjectName('deepseekModelSelectionSummary')
         self.deepseek_model_summary.setWordWrap(True)
+        self.agy_test_button = QPushButton('验证 AGY 文本连接', provider_card)
+        self.agy_test_button.setObjectName('verifyAgyConnectionButton')
+        self.agy_test_button.setToolTip(
+            '发送一条固定 canary 提示验证本机 agy CLI 连接；不会发送题目或项目文件。'
+        )
+        self.agy_test_button.clicked.connect(self.agy_connection_test_requested.emit)
+        self.agy_model_button = QPushButton('AGY 模型与推理强度…', provider_card)
+        self.agy_model_button.setObjectName('openAgyModelSettingsButton')
+        self.agy_model_button.clicked.connect(self.agy_model_settings_requested.emit)
+        self.agy_model_summary = CaptionLabel(provider_card)
+        self.agy_model_summary.setObjectName('agyModelSelectionSummary')
+        self.agy_model_summary.setWordWrap(True)
         form.addRow('Agent', self.provider_combo)
         form.addRow('本机接入状态', self.connection_label)
         provider_layout.addLayout(form)
@@ -155,8 +202,12 @@ class SettingsView(QWidget):
         provider_layout.addWidget(self.codex_model_summary)
         provider_layout.addWidget(self.deepseek_model_button)
         provider_layout.addWidget(self.deepseek_model_summary)
+        provider_layout.addWidget(self.agy_test_button)
+        provider_layout.addWidget(self.agy_model_button)
+        provider_layout.addWidget(self.agy_model_summary)
         self._update_codex_model_summary()
         self._update_deepseek_model_summary()
+        self._update_agy_model_summary()
         content_layout.addWidget(provider_card)
 
         preflight_card = CardWidget(content)
@@ -169,7 +220,7 @@ class SettingsView(QWidget):
         preflight_layout.addWidget(CaptionLabel('自动运行门槛', preflight_card))
         preflight_layout.addWidget(self.status_label)
         self.disclosure_label = BodyLabel(
-            'Codex 使用本机 CLI 登录。DeepSeek 使用 API；本应用不保存 API 密钥，'
+            'Codex 与 Antigravity (AGY) 使用本机 CLI 登录。DeepSeek 使用 API；本应用不保存 API 密钥，'
             '密钥从 DEEPSEEK_API_KEY 环境变量读取；若当前进程未继承，会只读检查 Windows 用户环境变量。'
             '密钥不显示也不写入项目数据。'
             'API 请求会发送审核页列出的题目、所选数据摘要和阶段结果，并按 token 用量计费。'
@@ -187,6 +238,7 @@ class SettingsView(QWidget):
             self.provider_combo.setCurrentIndex(0)
         self.provider_combo.currentIndexChanged.connect(self._selection_changed)
         self._selection_changed()
+        apply_harmony_glass_tree(self)
 
     @property
     def selected_provider(self) -> Provider:
@@ -209,6 +261,50 @@ class SettingsView(QWidget):
         self._deepseek_model_preference = preference
         self._deepseek_model_preference_error = False
         self._update_deepseek_model_summary()
+
+    def set_agy_model_preference(self, preference):
+        if preference is not None and not isinstance(preference, AgyModelPreference):
+            raise TypeError('AGY 模型设置类型无效。')
+        self._agy_model_preference = preference
+        self._agy_model_preference_error = False
+        self._update_agy_model_summary()
+
+    def _update_agy_model_summary(self):
+        if not hasattr(self, 'agy_model_summary'):
+            return
+        if self._agy_model_preference_error:
+            summary = 'AGY 模型设置文件无效；正式运行会停止发送请求。'
+        elif self._agy_model_preference is None:
+            summary = '当前沿用 AGY CLI 默认模型与推理强度。'
+        else:
+            effort_part = f' · {self._agy_model_preference.effort}' if self._agy_model_preference.effort else ''
+            summary = f'当前选择：{self._agy_model_preference.model}{effort_part}'
+        self.agy_model_summary.setText(summary)
+
+    def set_agy_probe_pending(self):
+        self._agy_probe_pending = True
+        self.agy_test_button.setEnabled(False)
+        self._agy_connection_text = '正在用固定提示验证本机 AGY 连接；不会发送题目或项目文件。'
+        if self.selected_provider is Provider.AGY:
+            self.connection_label.setText(self._agy_connection_text)
+
+    def set_agy_probe_status(self, status: ProviderStatus):
+        if not isinstance(status, ProviderStatus) or status.provider is not Provider.AGY:
+            raise TypeError('AGY 连接检查状态无效。')
+        self._agy_probe_pending = False
+        self.agy_test_button.setEnabled(self.selected_provider is Provider.AGY)
+        self._statuses[Provider.AGY] = status
+        self._agy_connection_text = status.message
+        if self.selected_provider is Provider.AGY:
+            self._selection_changed()
+
+    def set_agy_probe_failure(self):
+        self._agy_probe_pending = False
+        self.agy_test_button.setEnabled(self.selected_provider is Provider.AGY)
+        self._statuses[Provider.AGY] = _unverified_status(Provider.AGY)
+        self._agy_connection_text = '本机 AGY 连接验证失败；请确认 agy CLI 已安装并完成登录。'
+        if self.selected_provider is Provider.AGY:
+            self._selection_changed()
 
     def _update_codex_model_summary(self):
         if not hasattr(self, 'codex_model_summary'):
@@ -322,8 +418,13 @@ class SettingsView(QWidget):
         self.codex_test_button.setEnabled(
             self.selected_provider is Provider.CODEX and not self._codex_probe_pending
         )
+        self.agy_test_button.setEnabled(
+            self.selected_provider is Provider.AGY and not self._agy_probe_pending
+        )
         if self.selected_provider is Provider.CODEX:
             self.connection_label.setText(self._codex_connection_text)
+        elif self.selected_provider is Provider.AGY:
+            self.connection_label.setText(self._agy_connection_text)
         else:
             self.connection_label.setText(status.message)
         self.status_label.setText(status.message)

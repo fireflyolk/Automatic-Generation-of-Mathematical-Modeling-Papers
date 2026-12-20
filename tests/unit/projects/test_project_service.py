@@ -35,6 +35,15 @@ class ProjectServiceTests(unittest.TestCase):
         p.write_bytes(data)
         return p
 
+    def test_update_inputs_can_remove_all_data_files(self):
+        project = self.service.create('无附件', '原题', [self.source()])
+        revision = self.service.update_inputs(project, '修改题目', (), expected_revision=1)
+        self.assertEqual(2, revision)
+        root = self.paths.root / project.relative_path
+        _, _, manifest = latest_manifest(root)
+        self.assertEqual(['problem'], [entry['record']['kind'] for entry in manifest['sources']])
+        self.assertTrue((root / '00_inputs/source-0001-v0001.csv').is_file())
+
     def test_delete_removes_project_files_and_run_records(self):
         project_id = 'a' * 32
         project = Project(project_id, 'delete me', f'projects/{project_id}')

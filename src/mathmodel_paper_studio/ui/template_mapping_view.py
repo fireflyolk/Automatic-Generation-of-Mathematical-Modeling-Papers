@@ -4,8 +4,8 @@ from pathlib import Path
 from PySide6.QtCore import QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QScrollArea,
-    QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+    QScrollArea, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CardWidget, FluentIcon, FluentSystemColor,
@@ -19,6 +19,7 @@ from mathmodel_paper_studio.paper.template_inspector import (
 )
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping
 from mathmodel_paper_studio.paper.standards import get_default_paper_standard
+from mathmodel_paper_studio.ui.harmony_glass import apply_harmony_glass_tree, style_gradient_title
 from mathmodel_paper_studio.ui.workers import FunctionWorker
 
 _SECTIONS = (
@@ -55,6 +56,8 @@ def _set_status(label, state, text):
     colors = _status_color_pair(state)
     if colors is None:
         setCustomStyleSheet(label, '', '')
+        if hasattr(label, 'setTextColor'):
+            label.setTextColor(QColor('#50637c'), QColor('#50637c'))
         return
     light, dark = colors
     setCustomStyleSheet(label, f'QLabel {{ color: {light}; }}',
@@ -66,6 +69,11 @@ class TemplateMappingView(QWidget):
     mapping_saved = Signal(object, object)
     inspection_loaded = Signal(object)
     operation_failed = Signal(str)
+    export_bundle_requested = Signal()
+    open_pdf_requested = Signal()
+    open_latex_dir_requested = Signal()
+    open_excel_3d_requested = Signal()
+    open_drawio_dir_requested = Signal()
 
     def __init__(self, parent=None, *, thread_pool=None):
         super().__init__(parent)
@@ -80,12 +88,17 @@ class TemplateMappingView(QWidget):
         self._pending_template = None
         self._combos = {}
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 16, 20, 16)
-        outer.setSpacing(12)
-        outer.addWidget(TitleLabel('Word 模板映射', self))
-        outer.addWidget(CaptionLabel(
-            '选择当前项目中已导入的 DOCX 模板，再逐项确认论文内容对应的章节。', self,
-        ))
+        outer.setContentsMargins(20, 14, 20, 14)
+        outer.setSpacing(10)
+        page_title = TitleLabel('论文导出与模板', self)
+        page_title.setObjectName('templatePageTitle')
+        style_gradient_title(page_title)
+        outer.addWidget(page_title)
+        page_subtitle = CaptionLabel(
+            '支持一键导出国赛标准 LaTeX 工程（cumcmthesis）、完整排版 Word、编译 PDF，并自动生成 Draw.io 流程图与 Excel 三维图。', self,
+        )
+        page_subtitle.setWordWrap(True)
+        outer.addWidget(page_subtitle)
 
         self.page_scroll_area = QScrollArea(self)
         self.page_scroll_area.setObjectName('templateMappingPageScrollArea')
@@ -99,23 +112,70 @@ class TemplateMappingView(QWidget):
         content_layout.setContentsMargins(2, 2, 8, 8)
         content_layout.setSpacing(12)
 
+        export_card = CardWidget(content)
+        export_card.setObjectName('paperExportCenterCard')
+        export_layout = QVBoxLayout(export_card)
+        export_layout.addWidget(TitleLabel('国赛 LaTeX / Word / PDF 一键导出', export_card))
+        export_desc = CaptionLabel(
+            '自动套用国赛 cumcmthesis.cls 模板排版、生成 Draw.io 架构流程图与 Excel / Matplotlib 三维图，并调用本机 XeLaTeX 编译 PDF。',
+            export_card,
+        )
+        export_desc.setWordWrap(True)
+        export_layout.addWidget(export_desc)
+        export_primary_row = QHBoxLayout()
+        self.export_bundle_button = PrimaryPushButton('一键导出 LaTeX + Word + PDF', export_card)
+        self.export_bundle_button.setIcon(FluentIcon.SAVE)
+        self.export_bundle_button.setObjectName('exportCompleteBundleButton')
+        self.export_bundle_button.setEnabled(False)
+        export_primary_row.addWidget(self.export_bundle_button, 0, Qt.AlignmentFlag.AlignLeft)
+        export_primary_row.addStretch(1)
+        export_layout.addLayout(export_primary_row)
+
+        export_open_grid = QGridLayout()
+        export_open_grid.setContentsMargins(0, 0, 0, 0)
+        export_open_grid.setHorizontalSpacing(8)
+        export_open_grid.setVerticalSpacing(8)
+        self.open_pdf_button = PushButton('打开 PDF', export_card)
+        self.open_pdf_button.setObjectName('openExportedPdfButton')
+        self.open_pdf_button.setEnabled(False)
+        self.open_latex_dir_button = PushButton('打开 LaTeX 工程', export_card)
+        self.open_latex_dir_button.setObjectName('openExportedLatexButton')
+        self.open_latex_dir_button.setEnabled(False)
+        self.open_excel_3d_button = PushButton('打开 Excel 三维图', export_card)
+        self.open_excel_3d_button.setObjectName('openExportedExcelButton')
+        self.open_excel_3d_button.setEnabled(False)
+        self.open_drawio_dir_button = PushButton('打开 Draw.io 图表', export_card)
+        self.open_drawio_dir_button.setObjectName('openExportedDrawioButton')
+        self.open_drawio_dir_button.setEnabled(False)
+        export_open_grid.addWidget(self.open_pdf_button, 0, 0)
+        export_open_grid.addWidget(self.open_latex_dir_button, 0, 1)
+        export_open_grid.addWidget(self.open_excel_3d_button, 1, 0)
+        export_open_grid.addWidget(self.open_drawio_dir_button, 1, 1)
+        export_open_grid.setColumnStretch(2, 1)
+        export_layout.addLayout(export_open_grid)
+
+        self.export_status_label = BodyLabel(
+            '请先在“项目与数据”中选择已完成论文生成的项目，即可一键导出国赛 LaTeX、Word 与 PDF。',
+            export_card,
+        )
+        self.export_status_label.setObjectName('paperExportStatus')
+        self.export_status_label.setWordWrap(True)
+        export_layout.addWidget(self.export_status_label)
+        content_layout.addWidget(export_card)
+
         template_card = CardWidget(content)
         template_layout = QVBoxLayout(template_card)
-        template_layout.addWidget(TitleLabel('模板状态与选择', template_card))
-        template_layout.addWidget(CaptionLabel(
-            '只允许使用当前 F: 项目目录内已导入的 DOCX；来源模板以只读方式检查。',
-            template_card,
-        ))
+        template_layout.addWidget(TitleLabel('自定义 Word 模板（可选）', template_card))
         standard = get_default_paper_standard()
         self.template_label = BodyLabel(
-            f'{standard.display_name}（内置默认）', template_card,
+            f'{standard.display_name}（默认内置国赛格式）', template_card,
         )
         self.template_label.setObjectName('templateMappingSelectedPath')
         self.template_label.setAccessibleName('当前 Word 模板路径')
         self.template_label.setWordWrap(True)
         template_layout.addWidget(self.template_label)
         template_actions = QHBoxLayout()
-        self.choose_button = PushButton('选择模板', template_card)
+        self.choose_button = PushButton('选择自定义 Word 模板', template_card)
         self.choose_button.setIcon(FluentIcon.FOLDER)
         self.choose_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.choose_button.setObjectName('chooseTemplateButton')
@@ -124,7 +184,7 @@ class TemplateMappingView(QWidget):
         template_actions.addStretch(1)
         template_layout.addLayout(template_actions)
         self.template_status_label = BodyLabel(
-            '未选择自定义模板时，将使用内置 B078 论文格式；内容检查统一使用同一规范版本。',
+            '默认直接按国赛规范排版输出 Word / LaTeX / PDF，无需手动配置模板。',
             template_card,
         )
         self.template_status_label.setObjectName('templateMappingStatus')
@@ -140,59 +200,42 @@ class TemplateMappingView(QWidget):
         _set_status(self.template_status_label, 'neutral', self.template_status_label.text())
         # Keep the existing status attribute available to callers and tests.
         self.error_label = self.template_status_label
-        content_layout.addWidget(template_card)
 
-        mapping_card = CardWidget(content)
-        mapping_layout = QVBoxLayout(mapping_card)
-        mapping_layout.addWidget(TitleLabel('章节映射', mapping_card))
-        mapping_layout.addWidget(CaptionLabel(
-            '每个模板锚点只能分配给一个论文部分；不需要的项目可保留为“不映射”。',
-            mapping_card,
-        ))
-        self.mapping_empty_label = BodyLabel(
-            '检查完成后，模板标题与表格会显示在这里。', mapping_card,
+        self.mapping_empty_label = CaptionLabel(
+            '若导入了自定义 DOCX 模板，可在此指定对应章节锚点并保存。', template_card,
         )
         self.mapping_empty_label.setWordWrap(True)
-        mapping_layout.addWidget(self.mapping_empty_label)
+        template_layout.addWidget(self.mapping_empty_label)
 
-        self.mapping_scroll_area = QScrollArea(mapping_card)
+        self.mapping_scroll_area = QScrollArea(template_card)
         self.mapping_scroll_area.setObjectName('templateMappingChoicesScrollArea')
         self.mapping_scroll_area.setWidgetResizable(True)
         self.mapping_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.mapping_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.mapping_scroll_area.setMinimumHeight(180)
-        self.mapping_scroll_area.setMaximumHeight(360)
+        self.mapping_scroll_area.setMinimumHeight(160)
+        self.mapping_scroll_area.setMaximumHeight(320)
         choices = QWidget(self.mapping_scroll_area)
         choices_layout = QVBoxLayout(choices)
         choices_layout.setContentsMargins(2, 2, 8, 8)
         self.form = QFormLayout()
         self.form.setContentsMargins(0, 0, 0, 0)
-        self.form.setVerticalSpacing(10)
+        self.form.setVerticalSpacing(8)
         choices_layout.addLayout(self.form)
         choices_layout.addStretch(1)
         self.mapping_scroll_area.setWidget(choices)
         self.mapping_scroll_area.hide()
-        mapping_layout.addWidget(self.mapping_scroll_area)
-        content_layout.addWidget(mapping_card)
+        template_layout.addWidget(self.mapping_scroll_area)
 
-        unsupported_card = CardWidget(content)
-        unsupported_layout = QVBoxLayout(unsupported_card)
-        unsupported_layout.addWidget(TitleLabel('暂不支持的模板内容', unsupported_card))
-        self.unsupported_label = BodyLabel(
-            '文字框、嵌入对象、altChunk、ActiveX，以及其他无法安全保留的 Word 结构暂不支持。'
-            '请先在 Word 中移除这些内容，再重新导入；检查过程不会修改原模板。',
-            unsupported_card,
+        self.unsupported_label = CaptionLabel(
+            '注：自定义模板暂不支持文字框与 ActiveX，请使用常规标题和表格。',
+            template_card,
         )
         self.unsupported_label.setObjectName('templateMappingUnsupportedExplanation')
         self.unsupported_label.setWordWrap(True)
-        unsupported_layout.addWidget(self.unsupported_label)
-        content_layout.addWidget(unsupported_card)
+        template_layout.addWidget(self.unsupported_label)
 
-        save_card = CardWidget(content)
-        save_layout = QVBoxLayout(save_card)
-        save_layout.addWidget(TitleLabel('保存映射', save_card))
         save_actions = QHBoxLayout()
-        self.save_button = PrimaryPushButton('保存模板映射', save_card)
+        self.save_button = PushButton('保存模板映射', template_card)
         self.save_button.setIcon(FluentIcon.SAVE)
         self.save_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.save_button.setObjectName('saveTemplateMappingButton')
@@ -200,21 +243,74 @@ class TemplateMappingView(QWidget):
         self.save_button.setEnabled(False)
         save_actions.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignLeft)
         save_actions.addStretch(1)
-        save_layout.addLayout(save_actions)
-        self.save_status_label = BodyLabel(
-            '完成至少一项章节映射后，可将新版本保存到当前 F: 项目。', save_card,
+        template_layout.addLayout(save_actions)
+        self.save_status_label = CaptionLabel(
+            '仅在启用自定义 DOCX 模板时需要保存映射。', template_card,
         )
         self.save_status_label.setObjectName('templateMappingSaveStatus')
         self.save_status_label.setAccessibleName('映射保存状态')
         self.save_status_label.setWordWrap(True)
         _set_status(self.save_status_label, 'neutral', self.save_status_label.text())
-        save_layout.addWidget(self.save_status_label)
-        content_layout.addWidget(save_card)
+        template_layout.addWidget(self.save_status_label)
+        content_layout.addWidget(template_card)
         content_layout.addStretch(1)
         self.page_scroll_area.setWidget(content)
 
         self.choose_button.clicked.connect(self._choose_template)
         self.save_button.clicked.connect(self._save)
+        self.export_bundle_button.clicked.connect(self.export_bundle_requested.emit)
+        self.open_pdf_button.clicked.connect(self.open_pdf_requested.emit)
+        self.open_latex_dir_button.clicked.connect(self.open_latex_dir_requested.emit)
+        self.open_excel_3d_button.clicked.connect(self.open_excel_3d_requested.emit)
+        self.open_drawio_dir_button.clicked.connect(self.open_drawio_dir_requested.emit)
+        apply_harmony_glass_tree(self)
+
+    def set_export_state(
+        self,
+        *,
+        can_export: bool | None = None,
+        has_paper: bool | None = None,
+        summary: str | None = None,
+        status_text: str | None = None,
+        pdf_available: bool | None = None,
+        pdf_path=None,
+        latex_available: bool | None = None,
+        latex_dir=None,
+        excel_available: bool | None = None,
+        excel_3d_path=None,
+        drawio_available: bool | None = None,
+        drawio_dir=None,
+        busy: bool = False,
+    ) -> None:
+        export_ok = bool(can_export if can_export is not None else has_paper)
+        pdf_ok = bool(pdf_available if pdf_available is not None else (pdf_path is not None))
+        latex_ok = bool(latex_available if latex_available is not None else (latex_dir is not None))
+        excel_ok = bool(excel_available if excel_available is not None else (excel_3d_path is not None))
+        drawio_ok = bool(drawio_available if drawio_available is not None else (drawio_dir is not None))
+        self._last_export_flags = (export_ok, pdf_ok, latex_ok, excel_ok, drawio_ok)
+        self.export_bundle_button.setEnabled(export_ok and not busy)
+        self.export_bundle_button.setText('正在导出 LaTeX / PDF / 三维图…' if busy else '一键导出 LaTeX + Word + PDF')
+        self.open_pdf_button.setEnabled(pdf_ok and not busy)
+        self.open_latex_dir_button.setEnabled(latex_ok and not busy)
+        self.open_excel_3d_button.setEnabled(excel_ok and not busy)
+        self.open_drawio_dir_button.setEnabled(drawio_ok and not busy)
+        text = summary if summary is not None else status_text
+        if text is not None:
+            self.export_status_label.setText(text)
+
+    def set_export_busy(self, busy: bool, status_text: str | None = None) -> None:
+        export_ok, pdf_ok, latex_ok, excel_ok, drawio_ok = getattr(
+            self, '_last_export_flags', (False, False, False, False, False),
+        )
+        self.set_export_state(
+            can_export=export_ok,
+            pdf_available=pdf_ok,
+            latex_available=latex_ok,
+            excel_available=excel_ok,
+            drawio_available=drawio_ok,
+            status_text=status_text,
+            busy=busy,
+        )
 
     def set_project_root(self, project_root):
         candidate_root = validate_managed_path(Path(project_root))

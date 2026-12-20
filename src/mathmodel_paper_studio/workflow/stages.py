@@ -27,6 +27,7 @@ class PauseReason(str, Enum):
     OUTPUT_CONFLICT = 'output_conflict'
     CHECKPOINT_UNCERTAIN = 'checkpoint_uncertain'
     INPUT_CHANGED = 'input_changed'
+    USER_PAUSED = 'user_paused'
 
 
 _OUTPUT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
@@ -252,6 +253,14 @@ class WorkflowState:
         return replace(self, status=RunStatus.RUNNING, next_attempt=attempt,
                        generation=self.generation + 1, repair_cycle=cycle,
                        pause_reason=None, diagnostics=diagnostics)
+
+    def pause(self, reason: PauseReason = PauseReason.USER_PAUSED,
+              diagnostic: str = '已保存断点，重启应用后可继续运行。') -> 'WorkflowState':
+        if self.status is not RunStatus.RUNNING or self.next_stage is None:
+            raise ValueError('只有运行中的工作流可以保存断点暂停。')
+        diagnostics = (self.diagnostics + ((diagnostic,) if diagnostic else ()))[-256:]
+        return replace(self, status=RunStatus.PAUSED, generation=self.generation + 1,
+                       pause_reason=PauseReason(reason), diagnostics=diagnostics)
 
     def cancel(self) -> 'WorkflowState':
         if self.status not in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED):

@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 
 from mathmodel_paper_studio.paper.docx_qa import run_docx_qa
-from mathmodel_paper_studio.paper.docx_writer import PaperDraft, FigureDraft, TableDraft, TextSection, write_paper
+from mathmodel_paper_studio.paper.docx_writer import (
+    FigureDraft, PaperDraft, SubsectionDraft, TableDraft, TextSection, write_paper,
+)
 from mathmodel_paper_studio.paper.standards import PaperStandard
 from mathmodel_paper_studio.paper.template_inspector import inspect_template
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping
@@ -80,6 +82,40 @@ class DocxGenerationQaTests(unittest.TestCase):
         output = write_paper(template, self.output, inspection, mapping, PaperDraft())
 
         report = run_docx_qa(output.path, inspection, mapping, required_section_keys=('abstract',))
+
+        self.assertEqual(('abstract',), report.missing_sections)
+        self.assertEqual('failed', report.structural_status)
+
+    def test_qa_counts_body_under_generated_subsections(self):
+        draft = PaperDraft(
+            sections=(TextSection('abstract', (), (EVIDENCE,), subsections=(
+                SubsectionDraft('建模口径', ('按附件给定的参数计算服务能力。',), (EVIDENCE,)),
+            )),),
+            tables=(TableDraft('results_table', ('指标', '数值'), (('误差', '0.02'),), (EVIDENCE,)),),
+        )
+        output = write_paper(self.template, self.output, self.inspection, self.mapping, draft)
+
+        report = run_docx_qa(
+            output.path, self.inspection, self.mapping, required_section_keys=('abstract',),
+            standard=LENIENT_STANDARD, standard_sections=('abstract',),
+        )
+
+        self.assertEqual((), report.missing_sections)
+        self.assertNotEqual('failed', report.structural_status)
+
+    def test_qa_does_not_count_subheading_or_next_chapter_body(self):
+        placeholder = '<w:p><w:r><w:t>{{section:abstract}}</w:t></w:r></w:p>'
+        empty_child = '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 空小节</w:t></w:r></w:p>'
+        next_chapter_body = '<w:p><w:r><w:t>此段只属于结果章节。</w:t></w:r></w:p>'
+        xml = DOCUMENT_XML.replace(placeholder, empty_child).replace(
+            '<w:t>结果</w:t></w:r></w:p>', '<w:t>结果</w:t></w:r></w:p>' + next_chapter_body,
+        )
+        output = write_fixture(self.output / 'empty-chapter.docx', document_xml=xml)
+
+        report = run_docx_qa(
+            output, self.inspection, self.mapping, required_section_keys=('abstract',),
+            standard=LENIENT_STANDARD, standard_sections=('abstract',),
+        )
 
         self.assertEqual(('abstract',), report.missing_sections)
         self.assertEqual('failed', report.structural_status)

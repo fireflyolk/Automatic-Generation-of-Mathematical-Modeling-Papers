@@ -204,8 +204,7 @@ class ReleaseAuditContracts(unittest.TestCase):
     def test_build_preflight_requires_the_locked_computation_runtime(self):
         script = ROOT / "scripts/build_windows.ps1"
         runtime = Path(
-            r"F:\MathModelPaperStudio\downloads\mathmodel-paper-studio-sandbox-20261018"
-            r"\computation-runtime-final"
+            r"F:\MathModelPaperStudio\runtime\computation-runtime"
         )
         good = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),

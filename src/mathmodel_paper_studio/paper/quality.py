@@ -1,8 +1,15 @@
 """Content-focused writing checks for question-driven modeling papers."""
 from __future__ import annotations
 
+import re
 
 _CHINESE_NUMERALS = ('一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二')
+_QUESTION_NUMBERS = {
+    label: number for number, numeral in enumerate(_CHINESE_NUMERALS, start=1)
+    for label in (numeral, str(number))
+}
+_NUMBER_PATTERN = r'[0-9０-９]+|[零〇一二三四五六七八九十]+'
+_QUESTION_PREFIX = re.compile(rf'^(?:问题\s*({_NUMBER_PATTERN})|第\s*({_NUMBER_PATTERN})\s*问)')
 COVERAGE_SECTION_MINIMUMS = {
     'problem_analysis': 220,
     'model': 240,
@@ -30,16 +37,48 @@ def problem_scopes(decomposition: dict) -> tuple[dict, ...]:
     if not isinstance(decomposition, dict) or set(decomposition) != {'subproblems'}:
         raise ValueError('题目分解结构无效，不能建立逐题写作范围。')
     subproblems = decomposition['subproblems']
-    if not isinstance(subproblems, list) or not 1 <= len(subproblems) <= len(_CHINESE_NUMERALS):
+    if not isinstance(subproblems, list) or not 1 <= len(subproblems) <= 64:
         raise ValueError('题目分解数量无效，不能建立逐题写作范围。')
     if any(not isinstance(text, str) or not text.strip() or len(text) > 8000 or '\0' in text
            for text in subproblems):
         raise ValueError('题目分解包含无效子问题。')
+    descriptions = _group_numbered_questions(tuple(text.strip() for text in subproblems))
+    if len(descriptions) > len(_CHINESE_NUMERALS):
+        raise ValueError('无法从题目分解识别不超过十二个正式问题。')
     return tuple({
         'problem_id': f'problem_{index}',
         'heading': f'问题{_CHINESE_NUMERALS[index - 1]}',
-        'description': text.strip(),
-    } for index, text in enumerate(subproblems, start=1))
+        'description': description,
+    } for index, description in enumerate(descriptions, start=1))
+
+
+def _group_numbered_questions(subproblems):
+    numbered = {}
+    labeled_count = 0
+    for text in subproblems:
+        match = _QUESTION_PREFIX.match(text)
+        if match is None:
+            continue
+        label = match.group(1) or match.group(2)
+        if re.fullmatch(r'[0-9０-９]{1,2}', label):
+            label = str(int(label))
+        number = _QUESTION_NUMBERS.get(label)
+        if number is None:
+            return subproblems
+        numbered.setdefault(number, []).append(text)
+        labeled_count += 1
+    ordered_numbers = tuple(range(1, len(numbered) + 1))
+    if (not numbered or set(numbered) != set(ordered_numbers)
+            or (labeled_count < len(subproblems) and labeled_count == len(numbered))):
+        return subproblems
+    # The full decomposition, including common tasks, is still supplied as
+    # upstream context. Only numbered questions need their own subsections.
+    return tuple('\n'.join(numbered[number]) for number in ordered_numbers)
+
+
+def _matches_heading(title, heading):
+    title = title.strip()
+    return title.startswith(heading) and re.match(_NUMBER_PATTERN, title[len(heading):]) is None
 
 
 def batch_problem_coverage(batch_id: str, scopes: tuple[dict, ...]) -> dict | None:
@@ -84,7 +123,7 @@ def validate_problem_coverage(sections: list[dict], requirement: dict | None) ->
         matching = [item for item in subsections
                     if isinstance(item, dict)
                     and isinstance(item.get('title'), str)
-                    and item['title'].strip().startswith(problem['heading'])]
+                    and _matches_heading(item['title'], problem['heading'])]
         if len(matching) != 1:
             raise ValueError(f"子问题覆盖不完整：{problem['heading']}。")
         paragraphs = matching[0].get('paragraphs')
@@ -110,7 +149,7 @@ def problem_coverage_evidence(sections, scopes: tuple[dict, ...]) -> tuple[dict,
         heading = problem['heading']
         matching = [item for item in subsections
                     if isinstance(getattr(item, 'title', None), str)
-                    and item.title.strip().startswith(heading)]
+                    and _matches_heading(item.title, heading)]
         evidence_ids = tuple(dict.fromkeys(
             evidence_id
             for item in matching

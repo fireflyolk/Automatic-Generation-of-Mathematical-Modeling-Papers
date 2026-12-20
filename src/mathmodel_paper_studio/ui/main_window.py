@@ -1,14 +1,18 @@
 """Chinese PySide6 workbench shell; providers stay closed without fresh trusted evidence."""
 import hashlib
+import inspect
 import json
+import os
 import re
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from pathlib import PurePosixPath
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QUrl, QThreadPool, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMessageBox,
     QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget,
@@ -33,17 +37,23 @@ from mathmodel_paper_studio.agents.deepseek_model_preferences import (
     DeepSeekModelPreferenceError,
     DeepSeekModelPreferenceStore,
 )
+from mathmodel_paper_studio.agents.agy_model_preferences import (
+    AgyModelPreferenceError,
+    AgyModelPreferenceStore,
+)
+from mathmodel_paper_studio.agents.agy_text_service import AgyTextService
 from mathmodel_paper_studio.agents.providers.deepseek_api import DeepSeekApiClient
 from mathmodel_paper_studio.agents.codex_text_service import CodexTextService
 from mathmodel_paper_studio.bootstrap.paths import AppPaths, validate_managed_path
-from mathmodel_paper_studio.domain.models import Run, RunStatus, SourceFile
+from mathmodel_paper_studio.domain.models import Run, RunStatus, SourceFile, Stage, StageStatus
 from mathmodel_paper_studio.inputs.import_service import MAX_PROBLEM_TEXT_BYTES
-from mathmodel_paper_studio.execution.python_runner import PythonRunner
+from mathmodel_paper_studio.execution.python_runner import PythonRunner, RunArtifactLayout
 from mathmodel_paper_studio.execution.windows_sandbox import (
     WindowsSandboxExecutor,
     resolve_computation_runtime_root,
 )
 from mathmodel_paper_studio.paper.docx_qa import DocxQaReport, run_docx_qa
+from mathmodel_paper_studio.paper.latex_exporter import export_complete_paper_bundle
 from mathmodel_paper_studio.paper.standards import get_default_paper_standard, get_paper_standard
 from mathmodel_paper_studio.paper.template_inspector import inspect_template
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping
@@ -53,17 +63,26 @@ from mathmodel_paper_studio.storage.database import Database
 from mathmodel_paper_studio.storage.repositories import ProjectRepository, RunRepository
 from mathmodel_paper_studio.ui.project_wizard import ProjectWizard
 from mathmodel_paper_studio.ui.project_editor import ProjectEditorDialog
+from mathmodel_paper_studio.ui.agy_model_dialog import AgyModelDialog
 from mathmodel_paper_studio.ui.codex_model_dialog import CodexModelDialog
 from mathmodel_paper_studio.ui.deepseek_model_dialog import DeepSeekModelDialog
-from mathmodel_paper_studio.ui.run_panel import RunPanel
+from mathmodel_paper_studio.ui.harmony_glass import (
+    HarmonyWindowBackdropController,
+    install_harmony_window_chrome,
+    paint_harmony_aurora,
+    style_gradient_title,
+)
+from mathmodel_paper_studio.ui.run_panel import RunPanel, _STAGE_TEXT, _STAGE_STATUS_TEXT
 from mathmodel_paper_studio.ui.run_review import RunReviewDialog, RunReviewModel
 from mathmodel_paper_studio.ui.settings_view import SettingsView
 from mathmodel_paper_studio.ui.template_mapping_view import TemplateMappingView
 from mathmodel_paper_studio.ui.workers import FunctionWorker
+from mathmodel_paper_studio.workflow.checkpoint import CheckpointStore
 from mathmodel_paper_studio.workflow.live_engine import LiveWorkflowEngine
 from mathmodel_paper_studio.workflow.provider_clients import ProviderClientRegistry
-from mathmodel_paper_studio.workflow.progress import ProgressKind
-from mathmodel_paper_studio.workflow.stages import WORKFLOW_STAGES
+from mathmodel_paper_studio.workflow.progress import ProgressKind, RunProgressReporter
+from mathmodel_paper_studio.workflow.run_memory import ProjectMemoryRecord, RunSessionMemory
+from mathmodel_paper_studio.workflow.stages import PauseReason, WORKFLOW_STAGES
 
 _MAX_PROFILE_BYTES = 1024 * 1024
 _MAX_SOURCE_BYTES = 64 * 1024 * 1024
@@ -93,10 +112,23 @@ def _set_feedback(label, text, state):
     colors = _status_color_pair(state)
     if colors is None:
         setCustomStyleSheet(label, '', '')
+        if hasattr(label, 'setTextColor'):
+            label.setTextColor(QColor('#50637c'), QColor('#50637c'))
         return
-    light, dark = colors
-    setCustomStyleSheet(label, f'QLabel {{ color: {light}; }}',
-                        f'QLabel {{ color: {dark}; }}')
+    light, _dark = colors
+    # Always render crisp high-contrast light-canvas foregrounds on HarmonyOS frosted glass
+    # even when Windows itself is in Dark Mode.
+    refined = {
+        'success': '#047857',
+        'warning': '#b45309',
+        'error': '#c81e1e',
+        'loading': '#0a59f7',
+    }.get(state, light)
+    setCustomStyleSheet(
+        label,
+        f'QLabel {{ color: {refined}; }}',
+        f'QLabel {{ color: {refined}; }}',
+    )
 
 
 @dataclass(frozen=True)
@@ -105,6 +137,59 @@ class _ArtifactReviewResult:
     paper_path: Path | None
     qa_report: DocxQaReport | None
     review_items: tuple[str, ...]
+    run_root: Path | None = None
+    run_status: RunStatus | None = None
+    completed_stages: int = 0
+    next_stage: Stage | None = None
+
+
+@dataclass
+class _ProjectRunSession:
+    project_id: str
+    project_title: str
+    run: Run
+    pause_event: threading.Event = field(default_factory=threading.Event)
+    worker: object = None
+    worker_signals: object = None
+    latest_state: object = None
+    status: RunStatus = RunStatus.CREATED
+    status_text: str = ''
+    event_lines: list[str] = field(default_factory=list)
+    progress_events: list[object] = field(default_factory=list)
+    resume_operation: object = None
+    cancel_operation: object = None
+    pause_operation: object = None
+    deepseek_client: object = None
+    selected_source_ids: tuple[str, ...] = ()
+    progress_reporter: object = None
+
+    @property
+    def is_running(self) -> bool:
+        return self.worker is not None
+
+    @property
+    def completed_stages(self) -> int:
+        state = self.latest_state
+        if state is None or not hasattr(state, 'stage_records'):
+            return 0
+        return len({
+            record.stage for record in state.stage_records
+            if record.status is StageStatus.COMPLETED
+        })
+
+    def stage_lines(self) -> tuple[str, ...]:
+        state = self.latest_state
+        if state is None or not hasattr(state, 'stage_records'):
+            return ()
+        lines = []
+        for record in state.stage_records:
+            stage = _STAGE_TEXT.get(record.stage.value, record.stage.value)
+            status = _STAGE_STATUS_TEXT.get(record.status, record.status.value)
+            lines.append(f'{stage}：{status}（尝试 {record.attempt + 1}）')
+        if getattr(state, 'next_stage', None) is not None:
+            stage = _STAGE_TEXT.get(state.next_stage.value, state.next_stage.value)
+            lines.append(f'下一阶段：{stage}')
+        return tuple(lines)
 
 
 class _WorkspaceNavigation:
@@ -135,27 +220,40 @@ class MainWindow(FluentWindow):
 
     def __init__(self, paths: AppPaths, *, project_repository=None, run_repository=None,
                  project_service=None, workflow_engine=None, provider_statuses=None,
-                 scope_verifier=None, thread_pool=None, codex_probe=None, parent=None):
+                 scope_verifier=None, thread_pool=None, codex_probe=None, agy_probe=None,
+                 parent=None):
         super().__init__(parent)
         if not isinstance(paths, AppPaths):
             raise TypeError('主窗口需要经过路径校验的 AppPaths。')
         self.paths = paths
         self.paths.ensure_directories()
-        self.thread_pool = thread_pool or QThreadPool.globalInstance()
+        if thread_pool is None:
+            pool = QThreadPool.globalInstance()
+            if pool.maxThreadCount() < 8:
+                pool.setMaxThreadCount(max(8, os.cpu_count() or 4))
+            self.thread_pool = pool
+        else:
+            self.thread_pool = thread_pool
         self.database = Database(paths)
         self.database.migrate()
         self.projects = project_repository or ProjectRepository(self.database)
         self.runs = run_repository or RunRepository(self.database)
         self.project_service = project_service or ProjectService(paths, self.projects)
         self.deepseek_model_preferences = DeepSeekModelPreferenceStore(paths)
+        self.agy_model_preferences = AgyModelPreferenceStore(paths)
+        self.run_memory = RunSessionMemory(paths)
+        self._workflow_injected = workflow_engine is not None
         codex_runtime = None
+        agy_runtime = None
         if workflow_engine is None:
             codex_runtime = CodexTextService(paths)
+            agy_runtime = AgyTextService(paths)
             provider_clients = ProviderClientRegistry({
                 Provider.CODEX: codex_runtime,
                 Provider.DEEPSEEK: DeepSeekApiClient(
                     preference_resolver=self.deepseek_model_preferences.load,
                 ),
+                Provider.AGY: agy_runtime,
             })
             workflow_engine = LiveWorkflowEngine(
                 paths, self.projects, self.runs, provider_client=provider_clients,
@@ -179,6 +277,20 @@ class MainWindow(FluentWindow):
         self._codex_probe_workers = {}
         self._codex_model_workers = {}
         self._codex_model_dialogs = set()
+        agy_client = None
+        if agy_runtime is None:
+            try:
+                agy_client = self._provider_client(Provider.AGY)
+            except (KeyError, ValueError):
+                agy_client = None
+        self.agy_model_service = agy_runtime or agy_client
+        if not callable(getattr(self.agy_model_service, 'list_models', None)):
+            self.agy_model_service = AgyTextService(paths)
+        self.agy_probe = agy_probe or agy_runtime or agy_client or self.agy_model_service
+        self._agy_probe_generation = 0
+        self._agy_probe_workers = {}
+        self._agy_model_workers = {}
+        self._agy_model_dialogs = set()
         self._deepseek_model_workers = {}
         self._deepseek_model_dialogs = set()
         self._window_closing = False
@@ -198,7 +310,14 @@ class MainWindow(FluentWindow):
         self._project_delete_workers = {}
         self._run_controls_locked_project_id = None
         self._active_run = None
+        self._project_sessions: dict[str, _ProjectRunSession] = {}
         self._deepseek_consent_run_id = None
+        self._deepseek_consents: dict[str, object] = {}
+        self._export_generation = 0
+        self._export_workers = {}
+        self._current_run_root: Path | None = None
+        self._current_paper_path: Path | None = None
+        self._current_export_paths: dict[str, Path | None] = {}
         self._review_dialog = None
         self.setWindowTitle('数模论文工作台')
         self.resize(1180, 780)
@@ -223,6 +342,7 @@ class MainWindow(FluentWindow):
             paths, provider_statuses,
             codex_model_preferences=self.codex_model_preferences,
             deepseek_model_preferences=self.deepseek_model_preferences,
+            agy_model_preferences=self.agy_model_preferences,
         )
         destinations = (
             (self.project_page, 'projectPage', FluentIcon.FOLDER, '项目与数据'),
@@ -239,16 +359,31 @@ class MainWindow(FluentWindow):
         self.new_project_button.clicked.connect(self._new_project)
         self.delete_project_button.clicked.connect(self._delete_selected_project)
         self.template_view.project_creation_requested.connect(self._new_project)
+        self.template_view.export_bundle_requested.connect(self._export_complete_bundle)
+        self.template_view.open_pdf_requested.connect(self._open_exported_pdf)
+        self.template_view.open_latex_dir_requested.connect(self._open_exported_latex_dir)
+        self.template_view.open_excel_3d_requested.connect(self._open_exported_excel_3d)
+        self.template_view.open_drawio_dir_requested.connect(self._open_exported_drawio_dir)
         self.run_button.clicked.connect(self._review_run)
         self.edit_project_button.clicked.connect(self._edit_project)
         self.open_word_button.clicked.connect(self._open_selected_word)
+        self.open_pdf_button.clicked.connect(self._open_exported_pdf)
+        self.export_bundle_button.clicked.connect(self._export_complete_bundle)
+        self.artifact_list.itemDoubleClicked.connect(self._open_artifact_item)
         self.settings_view.provider_changed.connect(self._provider_changed)
         self.settings_view.codex_connection_test_requested.connect(self._start_codex_probe)
         self.settings_view.codex_model_settings_requested.connect(self._open_codex_model_settings)
         self.settings_view.deepseek_model_settings_requested.connect(
             self._open_deepseek_model_settings,
         )
+        self.settings_view.agy_connection_test_requested.connect(self._start_agy_probe)
+        self.settings_view.agy_model_settings_requested.connect(self._open_agy_model_settings)
         self.run_panel.artifact_access_requested.connect(self._show_artifact_review)
+        self.run_panel.saved_run_refresh_requested.connect(self._select_project)
+        self.run_panel.completed_run_requested.connect(
+            lambda: self._select_project(completed_only=True))
+        self.run_panel.project_switch_requested.connect(self._switch_to_project_id)
+        self.run_panel.operation_launched.connect(self._on_run_panel_operation_launched)
         self.run_panel.operation_succeeded.connect(self._run_succeeded)
         self.run_panel.operation_failed.connect(self._run_failed)
         self.run_panel.state_changed.connect(self._run_state_changed)
@@ -256,6 +391,9 @@ class MainWindow(FluentWindow):
         self.run_panel.cancel_requested.connect(self._cancel_paused_run)
         self._provider_changed(self.settings_view.selected_status)
         self._load_projects()
+        self._harmony_backdrop = HarmonyWindowBackdropController(self)
+        install_harmony_window_chrome(self)
+        self._refresh_parallel_indicators()
 
     def _build_project_page(self):
         page = QWidget()
@@ -265,17 +403,22 @@ class MainWindow(FluentWindow):
         layout.setSpacing(12)
 
         header = QHBoxLayout()
-        heading = QVBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(12)
         title = TitleLabel('项目与数据', page)
         title.setObjectName('projectPageTitle')
-        heading.addWidget(title)
+        style_gradient_title(title)
+        header.addWidget(title, 0)
         self.data_root_label = CaptionLabel(f'数据目录：{self.paths.root}', page)
         self.data_root_label.setWordWrap(True)
-        heading.addWidget(self.data_root_label)
-        header.addLayout(heading, 1)
-        self.selected_project_label = SubtitleLabel('尚未选择项目', page)
+        self.data_root_label.hide()
+        header.addStretch(1)
+        self.selected_project_label = BodyLabel('尚未选择项目', page)
         self.selected_project_label.setObjectName('activeProjectHeader')
         self.selected_project_label.setAccessibleName('活动项目状态')
+        self.selected_project_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
         self.selected_project_label.setWordWrap(True)
         _set_feedback(self.selected_project_label, '尚未选择项目', 'neutral')
         header.addWidget(self.selected_project_label, 1)
@@ -316,11 +459,15 @@ class MainWindow(FluentWindow):
         self.problem_card = CardWidget(details)
         problem_layout = QVBoxLayout(self.problem_card)
         problem_layout.addWidget(TitleLabel('题目与数据摘要', self.problem_card))
+        edit_row = QHBoxLayout()
+        edit_row.setContentsMargins(0, 0, 0, 0)
         self.edit_project_button = PushButton('编辑题目与数据', self.problem_card)
         self.edit_project_button.setObjectName('editProjectInputs')
         self.edit_project_button.setAccessibleName('编辑当前项目题目文本和数据文件')
         self.edit_project_button.setEnabled(False)
-        problem_layout.addWidget(self.edit_project_button)
+        edit_row.addWidget(self.edit_project_button, 0, Qt.AlignmentFlag.AlignLeft)
+        edit_row.addStretch(1)
+        problem_layout.addLayout(edit_row)
         problem_layout.addWidget(CaptionLabel('竞赛题目文本', self.problem_card))
         self.problem_view = QPlainTextEdit(self.problem_card)
         self.problem_view.setAccessibleName('当前项目题目文本')
@@ -343,14 +490,14 @@ class MainWindow(FluentWindow):
         sources_layout = QVBoxLayout(self.source_card)
         sources_layout.addWidget(TitleLabel('来源文件与运行范围', self.source_card))
         sources_note = CaptionLabel(
-            '文件路径和哈希校验通过后，勾选的输入才会纳入本次运行范围。',
+            '勾选本次参与建模与论文生成的题目及数据附件。',
             self.source_card,
         )
         sources_note.setWordWrap(True)
         sources_layout.addWidget(sources_note)
         self.source_list = QListWidget(self.source_card)
         self.source_list.setAccessibleName('本次运行可选输入文件')
-        self.source_list.setMinimumHeight(150)
+        self.source_list.setMinimumHeight(140)
         self.source_list.setWordWrap(True)
         self.source_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.source_list.itemChanged.connect(self._selection_changed)
@@ -359,19 +506,37 @@ class MainWindow(FluentWindow):
 
         self.artifact_card = CardWidget(details)
         artifacts_layout = QVBoxLayout(self.artifact_card)
-        artifacts_layout.addWidget(TitleLabel('产物审核', self.artifact_card))
+        artifacts_layout.addWidget(TitleLabel('论文成果与交付', self.artifact_card))
         self.artifact_list = QListWidget(self.artifact_card)
         self.artifact_list.setAccessibleName('本次运行产物')
-        self.artifact_list.setMaximumHeight(140)
+        self.artifact_list.setMaximumHeight(150)
+        self.artifact_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         artifacts_layout.addWidget(self.artifact_list)
-        self.qa_summary = BodyLabel('结构检查和 Word 页面检查结果会分开显示。', self.artifact_card)
+        self.qa_summary = BodyLabel('选择项目后将展示论文完成度与一键交付状态。', self.artifact_card)
         self.qa_summary.setAccessibleName('论文产物审核状态')
         self.qa_summary.setWordWrap(True)
         _set_feedback(self.qa_summary, self.qa_summary.text(), 'neutral')
         artifacts_layout.addWidget(self.qa_summary)
+        artifact_actions = QHBoxLayout()
+        artifact_actions.setContentsMargins(0, 2, 0, 0)
+        artifact_actions.setSpacing(8)
+        self.export_bundle_button = PushButton('导出交付包', self.artifact_card)
+        self.export_bundle_button.setObjectName('quickExportBundleButton')
+        self.export_bundle_button.setAccessibleName('一键生成国赛 LaTeX Word PDF 与三维图表')
+        self.export_bundle_button.setToolTip('一键生成国赛 LaTeX、完整 Word、PDF、Draw.io 流程图与三维图表')
+        self.export_bundle_button.setEnabled(False)
+        self.open_pdf_button = PushButton('打开 PDF', self.artifact_card)
+        self.open_pdf_button.setObjectName('openPaperPdfButton')
+        self.open_pdf_button.setAccessibleName('打开已生成的国赛标准 PDF 论文')
+        self.open_pdf_button.setEnabled(False)
+        artifact_actions.addWidget(self.export_bundle_button, 0)
+        artifact_actions.addWidget(self.open_pdf_button, 0)
+        artifact_actions.addStretch(1)
+        artifacts_layout.addLayout(artifact_actions)
         details_layout.addWidget(self.artifact_card)
 
         actions = QVBoxLayout()
+        actions.setSpacing(8)
         self.run_button = PrimaryPushButton('审核本次运行范围…', details)
         self.run_button.setIcon(FluentIcon.PLAY)
         self.run_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -403,33 +568,57 @@ class MainWindow(FluentWindow):
         self.artifact_card.setVisible(has_project)
         self.run_button.setVisible(has_project)
         self.open_word_button.setVisible(has_project)
+        self.open_pdf_button.setVisible(has_project)
+        self.export_bundle_button.setVisible(has_project)
         self.edit_project_button.setVisible(has_project)
+
+    def _switch_to_project_id(self, project_id: str):
+        for row in range(self.project_list.count()):
+            item = self.project_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == project_id:
+                self.project_list.setCurrentRow(row)
+                self.workspace.setCurrentWidget(self.run_panel)
+                return
 
     def _load_projects(self):
         current_id = self._project.project_id if self._project is not None else None
+        preferred_id = current_id or self.run_memory.load_last_project_id()
+        preferred_row = None
         self.project_list.blockSignals(True)
         self.project_list.clear()
-        for project in self.projects.list_all():
+        for row, project in enumerate(self.projects.list_all()):
             item = QListWidgetItem(project.title)
             item.setData(Qt.ItemDataRole.UserRole, project.project_id)
             self.project_list.addItem(item)
             if project.project_id == current_id:
                 item.setSelected(True)
+            if project.project_id == preferred_id:
+                preferred_row = row
         self.project_list.blockSignals(False)
         if current_id is None and self.project_list.count():
-            self.project_list.setCurrentRow(0)
+            self.project_list.setCurrentRow(preferred_row if preferred_row is not None else 0)
         elif self.project_list.count() == 0:
             self._project = None
             self._sources = ()
             self._source_revision = None
+            self._current_run_root = None
+            self._current_paper_path = None
+            self._current_export_paths = {}
             _set_feedback(self.selected_project_label, '尚未选择项目', 'neutral')
             self.problem_view.clear()
             self.source_list.clear()
             self.data_summary.clear()
             self.run_button.setEnabled(False)
             self.open_word_button.setEnabled(False)
+            self.open_pdf_button.setEnabled(False)
+            self.export_bundle_button.setEnabled(False)
             self.edit_project_button.setEnabled(False)
             self._set_project_page_state(False)
+            if hasattr(self, 'template_view'):
+                self.template_view.set_export_state(
+                    has_paper=False,
+                    status_text='尚未选择项目；请先新建或选择一个数模项目。',
+                )
         self._refresh_delete_project_button()
 
     def _new_project(self):
@@ -437,7 +626,17 @@ class MainWindow(FluentWindow):
         wizard.project_created.connect(lambda _project: self._load_projects())
         wizard.exec()
 
-    def _select_project(self):
+    def _detach_managed_panel_worker_if_switching(self, target_project_id: str):
+        if self.run_panel.active_worker is None or self._active_run is None:
+            return
+        active_pid = getattr(self._active_run, 'project_id', None)
+        if not active_pid or active_pid == target_project_id:
+            return
+        session = self._project_sessions.get(active_pid)
+        if session is not None and session.worker is self.run_panel.active_worker:
+            self.run_panel.detach_active_worker()
+
+    def _select_project(self, *, failed_run_id=None, completed_only=False):
         items = self.project_list.selectedItems()
         if not items:
             return
@@ -445,10 +644,17 @@ class MainWindow(FluentWindow):
         if project is None:
             self._show_error('\u9879\u76ee\u8bb0\u5f55\u5df2\u4e0d\u5b58\u5728\uff0c\u8bf7\u5237\u65b0\u5217\u8868\u3002')
             return
+        if completed_only and self.run_panel.active_worker is not None:
+            self._show_error('当前项目正在后台运行，请先暂停保存或等待完成后再查看历史运行。')
+            return
+        self._detach_managed_panel_worker_if_switching(project.project_id)
         for worker, _signals in tuple(self._project_load_workers.values()):
             worker.cancel()
         for worker, _signals in tuple(self._run_review_workers.values()):
             worker.cancel()
+        for worker, _signals in tuple(self._artifact_review_workers.values()):
+            worker.cancel()
+        self._artifact_review_generation += 1
         self._run_review_generation += 1
         self._run_review_pending = False
         self._project_load_generation += 1
@@ -456,19 +662,32 @@ class MainWindow(FluentWindow):
         self._project = project
         self._sources = ()
         self._source_revision = None
+        self._current_run_root = None
+        self._current_paper_path = None
+        self._current_export_paths = {}
+        try:
+            self.run_memory.save_last_project_id(project.project_id)
+        except OSError:
+            pass
         self._set_project_page_state(True)
-        _set_feedback(self.selected_project_label, f'活动项目：{project.title} · 正在后台读取', 'loading')
+        _set_feedback(self.selected_project_label, f'活动项目：{project.title} · 正在读取', 'loading')
         self.problem_view.clear()
         self.source_list.blockSignals(True)
         self.source_list.clear()
         self.source_list.blockSignals(False)
-        self.data_summary.setPlainText('\u6b63\u5728 F: \u540e\u53f0\u6821\u9a8c\u8f93\u5165\u6e05\u5355\u548c\u6587\u4ef6\u54c8\u5e0c\u2026')
+        self.data_summary.setPlainText('正在读取题目与数据摘要…')
         self.run_button.setEnabled(False)
         self.open_word_button.setEnabled(False)
+        self.open_word_button.setProperty('paperPath', '')
+        self.open_pdf_button.setEnabled(False)
+        self.export_bundle_button.setEnabled(False)
+        self.artifact_list.clear()
+        _set_feedback(self.qa_summary, '正在读取已保存的运行与成果…', 'loading')
         self.edit_project_button.setEnabled(False)
         project_root = self.paths.root / project.relative_path
         worker = FunctionWorker(lambda cancel, emit: self._read_project_snapshot(
-            project.project_id, project_root, cancel, emit))
+            project, project_root, cancel, emit, failed_run_id=failed_run_id,
+            completed_only=completed_only))
         signals = worker.signals
         self._project_load_workers[token] = (worker, signals)
         signals.succeeded.connect(lambda result, token=token: self._project_load_succeeded(token, result))
@@ -476,12 +695,14 @@ class MainWindow(FluentWindow):
         signals.finished.connect(lambda token=token: self._project_load_finished(token))
         self.thread_pool.start(worker)
         self._refresh_delete_project_button()
+        self._refresh_parallel_indicators()
         self.project_selected.emit(project)
 
     def _project_load_succeeded(self, token, snapshot):
         if token != self._project_load_generation:
             return
-        project_root, sources, problem, summary, revision = snapshot
+        (project_root, sources, problem, summary, revision, saved_state, saved_error,
+         failed_run_id, completed_only) = snapshot
         try:
             self.template_view.set_project_root(project_root)
             self._sources = sources
@@ -490,9 +711,16 @@ class MainWindow(FluentWindow):
             self.source_list.clear()
             for source in sources:
                 file_path = project_root / source.relative_path
-                kind_label = {'docx_data': 'DOCX 数据', 'docx': 'Word 模板'}.get(
-                    source.kind, source.kind.upper())
-                item = QListWidgetItem(f'{kind_label}  {source.relative_path}')
+                kind_label = {
+                    'problem': '竞赛题目',
+                    'docx_data': 'DOCX 数据',
+                    'docx': 'Word 模板',
+                    'csv': 'CSV 数据',
+                    'xlsx': 'Excel 数据',
+                }.get(source.kind, source.kind.upper())
+                display_name = Path(source.relative_path).name
+                item = QListWidgetItem(f'{kind_label}  {display_name}')
+                item.setToolTip(source.relative_path)
                 item.setData(Qt.ItemDataRole.UserRole, source.source_id)
                 item.setData(Qt.ItemDataRole.UserRole + 1, str(file_path))
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -510,6 +738,17 @@ class MainWindow(FluentWindow):
                 self.template_view.set_builtin_standard()
             self._set_run_enabled(bool(sources) and not self._run_review_pending)
             self._refresh_edit_project_button()
+            live_session = self._project_sessions.get(self._project.project_id)
+            if live_session is not None and live_session.is_running and not completed_only:
+                self._attach_session_to_panel(live_session)
+                _set_feedback(
+                    self.qa_summary,
+                    f'该项目正在后台运行（已完成 {live_session.completed_stages}/{len(WORKFLOW_STAGES)} 阶段），'
+                    '可切换至其他项目并行处理。',
+                    'loading',
+                )
+            else:
+                self._apply_saved_run(saved_state, saved_error, failed_run_id, completed_only)
         except (OSError, ValueError, TypeError) as exc:
             self._project_load_failed(token, str(exc))
         finally:
@@ -522,6 +761,7 @@ class MainWindow(FluentWindow):
         self._source_revision = None
         self.run_button.setEnabled(False)
         self.edit_project_button.setEnabled(False)
+        _set_feedback(self.qa_summary, '当前项目未能完成读取。', 'error')
         self.data_summary.setPlainText(f'\u8f93\u5165\u6e05\u5355\u65e0\u6cd5\u9a8c\u8bc1\uff1a{str(message)[:1000]}')
         if self._project is not None:
             _set_feedback(self.selected_project_label, f'{self._project.title} \uff08\u8f93\u5165\u68c0\u67e5\u5931\u8d25\uff09', 'error')
@@ -595,7 +835,10 @@ class MainWindow(FluentWindow):
     def _project_delete_block_reason(self, project_id):
         if self._project_delete_workers:
             return '另一个项目正在删除，请等待完成后重试。'
-        if (self._active_run is not None and self._active_run.project_id == project_id
+        session = self._project_sessions.get(project_id)
+        if session is not None and session.is_running:
+            return '该项目仍在后台运行；请先暂停保存或取消运行后再删除。'
+        if (self._active_run is not None and getattr(self._active_run, 'project_id', None) == project_id
                 and (self.run_panel.active_worker is not None
                      or self.run_panel.current_status in
                      (RunStatus.CREATED, RunStatus.RUNNING))):
@@ -615,7 +858,7 @@ class MainWindow(FluentWindow):
         self.run_button.setEnabled(bool(enabled))
 
     def _refresh_delete_project_button(self):
-        if not hasattr(self, 'delete_project_button'):
+        if self._window_closing or not hasattr(self, 'delete_project_button'):
             return
         items = self.project_list.selectedItems()
         if not items:
@@ -663,17 +906,28 @@ class MainWindow(FluentWindow):
         self._show_error(f'删除项目失败：{str(message)[:1000]}')
 
     def _clear_deleted_project_state(self, project_id):
+        self._project_sessions.pop(project_id, None)
+        try:
+            self.run_memory.remove_project(project_id)
+        except OSError:
+            pass
+        self._refresh_parallel_indicators()
         if self._project is None or self._project.project_id != project_id:
             return
         self._project = None
         self._sources = ()
         self._source_revision = None
+        self._current_run_root = None
+        self._current_paper_path = None
+        self._current_export_paths = {}
         self.problem_view.clear()
         self.source_list.clear()
         self.data_summary.clear()
         self.artifact_list.clear()
         self.open_word_button.setEnabled(False)
         self.open_word_button.setProperty('paperPath', '')
+        self.open_pdf_button.setEnabled(False)
+        self.export_bundle_button.setEnabled(False)
         self.edit_project_button.setEnabled(False)
         self.run_button.setEnabled(False)
         self._set_project_page_state(False)
@@ -704,7 +958,9 @@ class MainWindow(FluentWindow):
         self._refresh_edit_project_button()
         self._refresh_delete_project_button()
 
-    def _read_project_snapshot(self, project_id, project_root, cancel_event, emit_event):
+    def _read_project_snapshot(self, project, project_root, cancel_event, emit_event, *,
+                               failed_run_id=None, completed_only=False):
+        project_id = project.project_id
         project_root = validate_managed_path(project_root)
         if not project_root.is_dir():
             raise ValueError('\u9879\u76ee\u76ee\u5f55\u4e0d\u5b58\u5728\u3002')
@@ -725,7 +981,287 @@ class MainWindow(FluentWindow):
                 revisions.add(int(match.group(1)))
         if len(revisions) != 1:
             raise ValueError('项目输入版本不一致，请重新读取项目。')
-        return project_root, sources, problem, summary, revisions.pop()
+        saved_state, saved_error = self._read_saved_run(
+            project, cancel_event, failed_run_id, completed_only=completed_only)
+        return (project_root, sources, problem, summary, revisions.pop(),
+                saved_state, saved_error, failed_run_id, completed_only)
+
+    def _read_saved_run(self, project, cancel_event, run_id=None, *, completed_only=False):
+        """Read the best saved run checkpoint referenced by memory or the project index."""
+        try:
+            if run_id is not None:
+                run = self.runs.get(run_id)
+                if run is None or run.project_id != project.project_id or not run.checkpoint_sha256:
+                    return None, ''
+            else:
+                list_runs = getattr(self.runs, 'list_for_project', None)
+                runs = list_runs(project.project_id) if callable(list_runs) else ()
+                memory_record = None if completed_only else self.run_memory.load_project(project.project_id)
+                preferred_id = memory_record.run_id if memory_record is not None else None
+                candidates = []
+                preferred_candidate = None
+                for record in runs:
+                    self._raise_if_cancelled(cancel_event)
+                    if record.project_id != project.project_id or not record.checkpoint_sha256:
+                        continue
+                    if completed_only and record.status is not RunStatus.COMPLETED:
+                        continue
+                    root = validate_managed_path(self.paths.root / project.relative_path / record.relative_path)
+                    try:
+                        stamp = root.stat()
+                    except FileNotFoundError:
+                        continue
+                    created = getattr(stamp, 'st_birthtime_ns', stamp.st_ctime_ns)
+                    entry = (created, record.run_id, record)
+                    candidates.append(entry)
+                    if preferred_id and record.run_id == preferred_id:
+                        preferred_candidate = entry
+                if preferred_candidate is not None and preferred_candidate[2].status in (
+                        RunStatus.PAUSED, RunStatus.RUNNING):
+                    run = preferred_candidate[2]
+                else:
+                    run = max(candidates)[2] if candidates else None
+            self._raise_if_cancelled(cancel_event)
+            if run is None:
+                return None, ''
+            layout = RunArtifactLayout(self.paths, project, run)
+            state = CheckpointStore(layout, self.runs).recover(run)
+            self._raise_if_cancelled(cancel_event)
+            return state, ''
+        except InterruptedError:
+            raise
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            return None, str(exc)[:500]
+
+    def _apply_saved_run(self, state, error, failed_run_id, completed_only):
+        # Preserve an unmanaged worker (e.g. a unit test directly driving run_panel).
+        active_pid = getattr(self._active_run, 'project_id', None)
+        active_managed = active_pid in self._project_sessions if active_pid else False
+        if (self.run_panel.active_worker is not None and not active_managed
+                and (failed_run_id != self.run_panel.run_id
+                     or self.run_panel.current_status is not RunStatus.FAILED)):
+            return
+        local_run = (
+            self._active_run is not None
+            and self._project is not None
+            and getattr(self._active_run, 'project_id', None) == self._project.project_id
+            and self.run_panel.current_status in (
+                RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED,
+            )
+            and (self.run_panel.active_worker is not None or not completed_only)
+        )
+        if local_run and (state is None or state.run_id != self._active_run.run_id):
+            if not completed_only:
+                _set_feedback(self.qa_summary, '当前项目正在处理另一次运行。', 'neutral')
+                return
+            local_run = False
+        message = self.run_panel.status_label.text()
+        busy = message.startswith('运行失败：此运行正在其他窗口处理。')
+        if failed_run_id is not None and (state is None or state.status is RunStatus.RUNNING and not busy):
+            _set_feedback(self.qa_summary, message, 'error')
+            return
+        if not local_run:
+            self._active_run = None
+        if state is None:
+            self.run_panel.clear_saved_run()
+            self.run_panel.set_provider(self.settings_view.selected_status.provider)
+            self._sync_export_ui(None, None)
+            empty = (
+                '当前项目暂无已完成的论文运行。'
+                if completed_only
+                else '当前项目尚未开始运行，勾选数据后点击「审核本次运行范围…」即可开始。'
+            )
+            _set_feedback(self.qa_summary,
+                          f'无法读取已保存的运行：{error}' if error else empty,
+                          'error' if error else 'neutral')
+            return
+        if (not local_run
+                and state.next_stage is not None
+                and state.status in (
+                    RunStatus.PAUSED, RunStatus.RUNNING, RunStatus.CANCELLED, RunStatus.FAILED,
+                )):
+            self._show_saved_resumable_run(state)
+        else:
+            memory_record = self.run_memory.load_project(self._project.project_id) if self._project else None
+            recent = memory_record.recent_events if memory_record and memory_record.run_id == state.run_id else ()
+            self.run_panel.show_saved_run(state, read_only=not local_run, recent_events=recent)
+        self._run_succeeded(state)
+
+    def _show_saved_resumable_run(self, state):
+        """Restore any paused, interrupted, or stopped run so it can resume seamlessly."""
+        project = self._project
+        if project is None:
+            self.run_panel.show_saved_run(state)
+            return
+        run = self.runs.get(state.run_id)
+        if run is None:
+            self.run_panel.show_saved_run(state)
+            return
+        sources = tuple(self._sources)
+        memory_record = self.run_memory.load_project(project.project_id)
+        if memory_record is not None and memory_record.selected_source_ids:
+            valid_ids = {s.source_id for s in sources}
+            selected_ids = tuple(sid for sid in memory_record.selected_source_ids if sid in valid_ids)
+        else:
+            selected_ids = ()
+        if not selected_ids:
+            if state.status is RunStatus.PAUSED and state.next_stage is Stage.DOCX_QA:
+                selected_ids = tuple(source.source_id for source in sources if source.kind in ('problem', 'docx'))
+            else:
+                selected_ids = tuple(source.source_id for source in sources)
+        recent = memory_record.recent_events if memory_record and memory_record.run_id == state.run_id else ()
+        pause_event = threading.Event()
+        project_root = validate_managed_path(self.paths.root / project.relative_path)
+        can_direct_resume = state.status is RunStatus.PAUSED
+        expected_stage = Stage.DOCX_QA if (can_direct_resume and state.next_stage is Stage.DOCX_QA) else None
+
+        def _prepare_session_for_resume(target_run, emit):
+            engine = self._engine_for_session(target_run)
+            deepseek_client = None
+            if target_run.provider is Provider.DEEPSEEK:
+                deepseek_client = self._provider_client_for_engine(engine, Provider.DEEPSEEK)
+                authorize = getattr(deepseek_client, 'authorize_chargeable_requests', None)
+                is_authorized = getattr(deepseek_client, '_is_authorized', None)
+                already_ok = callable(is_authorized) and is_authorized(target_run.run_id)
+                if not already_ok and callable(authorize):
+                    pref = None
+                    try:
+                        pref = self.deepseek_model_preferences.load()
+                    except DeepSeekModelPreferenceError:
+                        pref = None
+                    if pref is None:
+                        authorize(target_run.run_id)
+                    else:
+                        authorize(target_run.run_id, preference=pref)
+                    self._deepseek_consents[target_run.run_id] = deepseek_client
+                    self._deepseek_consent_run_id = target_run.run_id
+            elif target_run.provider is Provider.CODEX:
+                codex_client = self._provider_client_for_engine(engine, Provider.CODEX)
+                prep = getattr(codex_client, 'prepare_selected_scope', None)
+                if callable(prep):
+                    selected_set = set(selected_ids)
+                    selected_sources = tuple(s for s in sources if s.source_id in selected_set)
+                    readable = tuple(project_root / s.relative_path for s in selected_sources)
+                    output_root = validate_managed_path(project_root / target_run.relative_path)
+                    ok, msg, errs = prep(project, target_run, readable, output_root, selected_sources)
+                    if not ok:
+                        detail = '；'.join(errs) if errs else msg
+                        raise RuntimeError(f'Codex 范围复检未通过：{detail}')
+                    emit('Codex 本机文件范围复检已通过。')
+            elif target_run.provider is Provider.AGY:
+                agy_client = self._provider_client_for_engine(engine, Provider.AGY)
+                prep = getattr(agy_client, 'prepare_selected_scope', None)
+                if callable(prep):
+                    selected_set = set(selected_ids)
+                    selected_sources = tuple(s for s in sources if s.source_id in selected_set)
+                    readable = tuple(project_root / s.relative_path for s in selected_sources)
+                    output_root = validate_managed_path(project_root / target_run.relative_path)
+                    ok, msg, errs = prep(project, target_run, readable, output_root, selected_sources)
+                    if not ok:
+                        detail = '；'.join(errs) if errs else msg
+                        raise RuntimeError(f'AGY 范围复检未通过：{detail}')
+                    emit('AGY 本机文件范围复检已通过。')
+            return engine, deepseek_client
+
+        def _revoke_if_needed(deepseek_client, target_run_id, result_state):
+            if deepseek_client is None:
+                return
+            status = result_state if isinstance(result_state, RunStatus) else getattr(result_state, 'status', None)
+            try:
+                status = RunStatus(status)
+            except (TypeError, ValueError):
+                status = None
+            if status is not RunStatus.PAUSED:
+                revoke = getattr(deepseek_client, 'revoke_chargeable_requests', None)
+                if callable(revoke):
+                    try:
+                        revoke(target_run_id)
+                    except Exception:
+                        pass
+                self._deepseek_consents.pop(target_run_id, None)
+                if self._deepseek_consent_run_id == target_run_id:
+                    self._deepseek_consent_run_id = None
+
+        def resume(cancel, emit):
+            pause_event.clear()
+            reporter = self.run_panel.progress_reporter
+            if can_direct_resume:
+                engine, ds_client = _prepare_session_for_resume(run, emit)
+                try:
+                    emit('正在从已保存的断点检查点接续运行…')
+                    kwargs = {'cancel_event': cancel, 'progress': reporter}
+                    if expected_stage is not None:
+                        kwargs['expected_stage'] = expected_stage
+                    if self._supports_kwarg(engine.resume, 'pause_event'):
+                        kwargs['pause_event'] = pause_event
+                    result = engine.resume(state.run_id, sources, selected_ids, **kwargs)
+                    _revoke_if_needed(ds_client, run.run_id, result)
+                    return result
+                except Exception:
+                    _revoke_if_needed(ds_client, run.run_id, RunStatus.FAILED)
+                    raise
+            else:
+                new_run_id = uuid4().hex
+                new_run = Run(
+                    new_run_id, project.project_id, state.provider,
+                    RunStatus.CREATED, f'90_runs/{new_run_id}',
+                )
+                engine, ds_client = _prepare_session_for_resume(new_run, emit)
+                continue_reporter = RunProgressReporter(
+                    new_run.run_id, self.run_panel.progress_event_received.emit,
+                )
+                try:
+                    emit(f'正在继承上次已完成阶段并从「{_STAGE_TEXT.get(state.next_stage.value, state.next_stage.value)}」接续运行…')
+                    result = engine.continue_from_checkpoint(
+                        state.run_id, new_run, sources, selected_ids,
+                        cancel_event=cancel, pause_event=pause_event,
+                        progress=continue_reporter,
+                    )
+                    _revoke_if_needed(ds_client, new_run.run_id, result)
+                    return result
+                except Exception:
+                    _revoke_if_needed(ds_client, new_run.run_id, RunStatus.FAILED)
+                    raise
+
+        cancel_op = None
+        if can_direct_resume:
+            def cancel(_cancel, emit):
+                emit('正在取消已暂停的运行。')
+                return self.workflow.cancel(state.run_id, progress=self.run_panel.progress_reporter)
+            cancel_op = cancel
+
+        def pause_op():
+            pause_event.set()
+            if self.run_panel.active_worker is not None:
+                self.run_panel.active_worker.cancel()
+
+        session = _ProjectRunSession(
+            project_id=project.project_id,
+            project_title=project.title,
+            run=run,
+            pause_event=pause_event,
+            latest_state=state,
+            status=state.status,
+            event_lines=list(recent),
+            resume_operation=resume,
+            cancel_operation=cancel_op,
+            pause_operation=pause_op,
+            selected_source_ids=selected_ids,
+        )
+        self._project_sessions[project.project_id] = session
+        self._active_run = run
+        self.run_panel.show_saved_run(
+            state,
+            read_only=False,
+            resume_operation=resume,
+            cancel_operation=cancel_op,
+            pause_operation=pause_op,
+            recent_events=recent,
+        )
+        self._refresh_parallel_indicators()
+
+    def _show_saved_word_qa(self, state):
+        self._show_saved_resumable_run(state)
 
     def _load_sources(self, project_id: str, project_root: Path, *, cancel_event=None,
                       emit_event=None) -> tuple[SourceFile, ...]:
@@ -806,7 +1342,7 @@ class MainWindow(FluentWindow):
                 )
             else:
                 summaries.append(f"{path.name}：{value.get('row_count', '?')} 行，{len(value.get('columns', []))} 列")
-        return '\n'.join(summaries) if summaries else '已导入数据；尚无表格摘要。'
+        return '\n'.join(summaries) if summaries else '未添加数据附件，将根据题目内容开展建模。'
 
     def _can_edit_project(self) -> bool:
         if (self._project is None or not self._sources or self._source_revision is None
@@ -958,6 +1494,7 @@ class MainWindow(FluentWindow):
         scope_errors = ()
         scope_verifier = self.scope_verifier
         codex_scope_verifier = None
+        agy_scope_verifier = None
         if run.provider is Provider.CODEX:
             probe = getattr(self.codex_probe, 'probe', None)
             try:
@@ -976,6 +1513,24 @@ class MainWindow(FluentWindow):
                     AdapterCapabilities(), False,
                 )
             codex_scope_verifier = getattr(self.codex_probe, 'prepare_selected_scope', None)
+        elif run.provider is Provider.AGY:
+            probe = getattr(self.agy_probe, 'probe', None)
+            try:
+                if not callable(probe):
+                    raise RuntimeError('AGY 本机探测接口不可用。')
+                fresh_status = probe(Provider.AGY, cancel_event=cancel_event)
+                if (not isinstance(fresh_status, ProviderStatus)
+                        or fresh_status.provider is not Provider.AGY):
+                    raise RuntimeError('AGY 本机探测未返回有效状态。')
+                review_status = fresh_status
+            except Exception:
+                self._raise_if_cancelled(cancel_event)
+                review_status = ProviderStatus(
+                    Provider.AGY, None, None, False, UnavailableReason.EVIDENCE_UNVERIFIED,
+                    '本次 AGY 本机探测未完成，自动运行保持关闭。',
+                    AdapterCapabilities(), False,
+                )
+            agy_scope_verifier = getattr(self.agy_probe, 'prepare_selected_scope', None)
         elif scope_verifier is None and run.provider is Provider.DEEPSEEK:
             scope_verifier = self._verify_deepseek_scope
 
@@ -989,6 +1544,15 @@ class MainWindow(FluentWindow):
             if not checks:
                 scope_message = 'Codex 本次所选文件未通过受控范围登记；自动运行保持关闭。'
                 scope_errors = ('缺少 Codex 所选范围验证器。',)
+        elif run.provider is Provider.AGY:
+            if scope_verifier is not None:
+                checks.append(scope_verifier)
+            if callable(agy_scope_verifier):
+                checks.append(lambda p, r, inputs, output: agy_scope_verifier(
+                    p, r, inputs, output, selected_sources, cancel_event=cancel_event))
+            if not checks:
+                scope_message = 'AGY 本次所选文件未通过受控范围登记；自动运行保持关闭。'
+                scope_errors = ('缺少 AGY 所选范围验证器。',)
         elif scope_verifier is not None:
             checks.append(scope_verifier)
 
@@ -1064,17 +1628,211 @@ class MainWindow(FluentWindow):
             signals.deleteLater()
         self._refresh_delete_project_button()
 
-    def _start_run(self, run: Run, sources, selected_ids, *, deepseek_model_preference=None):
-        if (self.run_panel.active_worker is not None
-                or (self._active_run is not None
-                    and self._active_run.run_id != run.run_id
-                    and self.run_panel.current_status is RunStatus.PAUSED)):
-            self._show_error('当前有一项运行仍在后台或暂停；请先结束、继续或取消该运行，再开始新运行。')
+    @staticmethod
+    def _supports_kwarg(fn, name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+                return True
+        return False
+
+    def _provider_client_for_engine(self, engine, provider):
+        client_or_registry = getattr(engine, 'provider_client', None)
+        resolver = getattr(client_or_registry, 'for_provider', None)
+        return resolver(provider) if callable(resolver) else client_or_registry
+
+    def _engine_for_session(self, run: Run):
+        """Return primary workflow or a dedicated per-run engine for concurrent DeepSeek runs."""
+        if self._workflow_injected or run.provider is not Provider.DEEPSEEK:
+            return self.workflow
+        primary_ds = self._provider_client(Provider.DEEPSEEK)
+        authorized_id = getattr(primary_ds, '_authorized_run_id', None)
+        if authorized_id is None or authorized_id == run.run_id:
+            return self.workflow
+        # Another DeepSeek run holds the primary client; create an isolated per-run client
+        # so each concurrent paper keeps its own single-run DeepSeek authorization.
+        isolated_clients = ProviderClientRegistry({
+            Provider.CODEX: self._provider_client(Provider.CODEX),
+            Provider.DEEPSEEK: DeepSeekApiClient(
+                preference_resolver=self.deepseek_model_preferences.load,
+            ),
+        })
+        return LiveWorkflowEngine(
+            self.paths, self.projects, self.runs, provider_client=isolated_clients,
+            computation_runner=PythonRunner(executor=WindowsSandboxExecutor(
+                resolve_computation_runtime_root(),
+            )),
+        )
+
+    def _is_project_run_blocking(self, project_id: str, *, exclude_run_id: str | None = None) -> bool:
+        session = self._project_sessions.get(project_id)
+        if session is not None and session.run.run_id != exclude_run_id:
+            if session.is_running or session.status is RunStatus.PAUSED:
+                return True
+        if (self._active_run is not None
+                and getattr(self._active_run, 'project_id', None) == project_id
+                and self._active_run.run_id != exclude_run_id
+                and (self.run_panel.active_worker is not None
+                     or self.run_panel.current_status is RunStatus.PAUSED)):
+            return True
+        if self.run_panel.active_worker is not None:
+            active_pid = getattr(self._active_run, 'project_id', None)
+            if active_pid is None or active_pid not in self._project_sessions:
+                return True
+        return False
+
+    def _persist_session_memory(self, session: _ProjectRunSession):
+        try:
+            self.run_memory.save_project(ProjectMemoryRecord(
+                project_id=session.project_id,
+                run_id=session.run.run_id,
+                provider=session.run.provider.value,
+                status=session.status.value,
+                selected_source_ids=tuple(session.selected_source_ids),
+                recent_events=tuple(session.event_lines[-40:]),
+                updated_at=time.time(),
+            ))
+        except OSError:
+            pass
+
+    def _refresh_parallel_indicators(self):
+        items = []
+        running_count = 0
+        for pid, session in self._project_sessions.items():
+            if session.is_running:
+                running_count += 1
+            if session.is_running or session.status in (RunStatus.PAUSED, RunStatus.COMPLETED):
+                items.append({
+                    'project_id': pid,
+                    'title': session.project_title,
+                    'running': session.is_running,
+                    'status': session.status,
+                })
+        active_pid = self._project.project_id if self._project is not None else None
+        if hasattr(self, 'run_panel'):
+            self.run_panel.set_parallel_sessions(items, active_project_id=active_pid)
+        chip = getattr(self, '_harmony_status_chip', None)
+        if chip is not None:
+            if running_count > 0:
+                chip.setText(f'● 并行运行中：{running_count} 项')
+            else:
+                chip.setText('● 就绪 · 支持多论文并行')
+
+    def _attach_session_to_panel(self, session: _ProjectRunSession):
+        self._active_run = session.run
+        self.run_panel.attach_active_worker(
+            session.worker,
+            session.worker_signals,
+            run_id=session.run.run_id,
+            provider=session.run.provider,
+            status=session.status,
+            status_text=session.status_text or '后台运行中（支持切换其他项目并行处理）',
+            completed_stages=session.completed_stages,
+            stage_lines=session.stage_lines(),
+            event_lines=session.event_lines,
+            progress_events=session.progress_events,
+            resume_operation=session.resume_operation,
+            cancel_operation=session.cancel_operation,
+            pause_operation=session.pause_operation,
+        )
+        self._refresh_parallel_indicators()
+
+    def _on_run_panel_operation_launched(self, worker, signals):
+        if self._active_run is None:
             return
+        pid = getattr(self._active_run, 'project_id', None) or (
+            self._project.project_id if self._project is not None else None
+        )
+        if not pid:
+            return
+        session = self._project_sessions.get(pid)
+        if session is None:
+            # Only manage sessions whose active run matches the tracked project or was explicitly started.
+            if self._project is None or self._project.project_id != pid:
+                return
+            session = _ProjectRunSession(
+                project_id=pid,
+                project_title=getattr(self._project, 'title', pid),
+                run=self._active_run,
+            )
+            self._project_sessions[pid] = session
+        session.worker = worker
+        session.worker_signals = signals
+        session.status = RunStatus.RUNNING
+        session.status_text = '后台运行中'
+        self.run_panel.set_worker_managed_externally(True)
+        if session.pause_operation is not None:
+            self.run_panel.set_pause_operation(session.pause_operation)
+        signals.event_received.connect(lambda text, pid=pid: self._on_session_event(pid, text))
+        signals.succeeded.connect(lambda result, pid=pid: self._on_session_succeeded(pid, result))
+        signals.failed.connect(lambda msg, pid=pid: self._on_session_failed(pid, msg))
+        signals.finished.connect(lambda pid=pid, w=worker, s=signals: self._on_session_finished(pid, w, s))
+        self._persist_session_memory(session)
+        self._refresh_parallel_indicators()
+
+    def _on_session_event(self, project_id: str, text: str):
+        session = self._project_sessions.get(project_id)
+        if session is None:
+            return
+        session.event_lines.append(text)
+        if len(session.event_lines) > 200:
+            del session.event_lines[:-200]
+
+    def _on_session_succeeded(self, project_id: str, result):
+        session = self._project_sessions.get(project_id)
+        if session is None:
+            return
+        if hasattr(result, 'stage_records') and hasattr(result, 'status'):
+            session.latest_state = result
+            session.status = result.status
+            if hasattr(result, 'run_id') and result.run_id != session.run.run_id:
+                updated_run = self.runs.get(result.run_id)
+                if updated_run is not None:
+                    session.run = updated_run
+                    if self._project is not None and self._project.project_id == project_id:
+                        self._active_run = updated_run
+        elif isinstance(result, RunStatus):
+            session.status = result
+        else:
+            session.status = RunStatus.COMPLETED
+        self._persist_session_memory(session)
+        self._refresh_parallel_indicators()
+
+    def _on_session_failed(self, project_id: str, message: str):
+        session = self._project_sessions.get(project_id)
+        if session is None:
+            return
+        session.status = RunStatus.FAILED
+        session.status_text = f'运行中断：{message}'
+        session.event_lines.append(session.status_text)
+        self._persist_session_memory(session)
+        self._refresh_parallel_indicators()
+
+    def _on_session_finished(self, project_id: str, worker, signals):
+        session = self._project_sessions.get(project_id)
+        if session is not None and session.worker is worker:
+            session.worker = None
+            session.worker_signals = None
+            self._persist_session_memory(session)
+        if signals is not None:
+            signals.deleteLater()
+        self._refresh_parallel_indicators()
+        self._refresh_delete_project_button()
+
+    def _start_run(self, run: Run, sources, selected_ids, *, deepseek_model_preference=None):
+        if self._is_project_run_blocking(run.project_id, exclude_run_id=run.run_id):
+            self._show_error('当前项目有一项运行仍在后台或暂停；请先结束、继续或取消该运行，再开始新运行。')
+            return
+        # Allow another project to keep running concurrently in the background.
+        self._detach_managed_panel_worker_if_switching(run.project_id)
+        engine = self._engine_for_session(run)
         self.run_panel.set_provider(run.provider)
         deepseek_client = None
         if run.provider is Provider.DEEPSEEK:
-            deepseek_client = self._provider_client(Provider.DEEPSEEK)
+            deepseek_client = self._provider_client_for_engine(engine, Provider.DEEPSEEK)
             authorize = getattr(deepseek_client, 'authorize_chargeable_requests', None)
             if not callable(authorize):
                 self._show_error('DeepSeek 文本服务尚未接入；本次运行没有发送任何请求。')
@@ -1087,17 +1845,21 @@ class MainWindow(FluentWindow):
                 else:
                     authorize(run.run_id, preference=deepseek_model_preference)
                 self._deepseek_consent_run_id = run.run_id
+                self._deepseek_consents[run.run_id] = deepseek_client
             except (ValueError, TypeError, RuntimeError):
                 self._show_error('DeepSeek 本次费用授权未能建立；没有发送任何请求。')
                 return
         consent_active = deepseek_client is not None
         progress_reporter = self.run_panel.begin_progress_run(run.run_id)
+        pause_event = threading.Event()
+        project_title = getattr(self._project, 'title', run.project_id) if self._project is not None else run.project_id
 
         def revoke_consent():
             nonlocal consent_active
             if consent_active:
                 deepseek_client.revoke_chargeable_requests(run.run_id)
                 consent_active = False
+                self._deepseek_consents.pop(run.run_id, None)
                 if self._deepseek_consent_run_id == run.run_id:
                     self._deepseek_consent_run_id = None
 
@@ -1111,24 +1873,30 @@ class MainWindow(FluentWindow):
                 revoke_consent()
             return state
 
+        run_sources = tuple(self._sources)
+
         def operation(cancel, emit):
+            pause_event.clear()
             try:
-                emit('运行请求已进入后台线程。')
-                state = self.workflow.start(self._project.project_id, run.run_id, self._sources,
-                                            selected_ids, cancel_event=cancel,
-                                            progress=progress_reporter)
+                emit('运行请求已进入后台线程（支持多论文并行与断点记忆）。')
+                kwargs = {'cancel_event': cancel, 'progress': progress_reporter}
+                if self._supports_kwarg(engine.start, 'pause_event'):
+                    kwargs['pause_event'] = pause_event
+                state = engine.start(run.project_id, run.run_id, run_sources,
+                                     selected_ids, **kwargs)
                 return finish_or_retain_consent(state)
             except Exception:
                 revoke_consent()
                 raise
 
         def resume_operation(cancel, emit):
+            pause_event.clear()
             try:
                 emit('正在恢复已验证的运行检查点。')
-                state = self.workflow.resume(
-                    run.run_id, self._sources, selected_ids, cancel_event=cancel,
-                    progress=progress_reporter,
-                )
+                kwargs = {'cancel_event': cancel, 'progress': progress_reporter}
+                if self._supports_kwarg(engine.resume, 'pause_event'):
+                    kwargs['pause_event'] = pause_event
+                state = engine.resume(run.run_id, run_sources, selected_ids, **kwargs)
                 return finish_or_retain_consent(state)
             except Exception:
                 revoke_consent()
@@ -1137,50 +1905,100 @@ class MainWindow(FluentWindow):
         def cancel_operation(cancel, emit):
             try:
                 emit('正在取消已暂停运行。')
-                state = self.workflow.cancel(run.run_id, progress=progress_reporter)
+                state = engine.cancel(run.run_id, progress=progress_reporter)
                 return finish_or_retain_consent(RunStatus.CANCELLED if state is None else state)
             except Exception:
                 revoke_consent()
                 raise
 
+        def pause_operation():
+            pause_event.set()
+            session_obj = self._project_sessions.get(run.project_id)
+            if session_obj is not None and session_obj.worker is not None:
+                session_obj.worker.cancel()
+            elif self.run_panel.active_worker is not None:
+                self.run_panel.active_worker.cancel()
+
+        session = _ProjectRunSession(
+            project_id=run.project_id,
+            project_title=project_title,
+            run=run,
+            pause_event=pause_event,
+            status=RunStatus.RUNNING,
+            resume_operation=resume_operation,
+            cancel_operation=cancel_operation,
+            pause_operation=pause_operation,
+            deepseek_client=deepseek_client,
+            selected_source_ids=tuple(selected_ids),
+            progress_reporter=progress_reporter,
+        )
+
         try:
             self.runs.add(run)
             self._active_run = run
+            self._project_sessions[run.project_id] = session
+            self._persist_session_memory(session)
             self._refresh_edit_project_button()
             self.artifact_list.clear()
             self.open_word_button.setEnabled(False)
             self.open_word_button.setProperty('paperPath', '')
-            _set_feedback(self.qa_summary, '运行已开始；产物会在后台校验。', 'loading')
+            self.open_pdf_button.setEnabled(False)
+            self.export_bundle_button.setEnabled(False)
+            _set_feedback(self.qa_summary, '运行已开始；完成后将自动生成完整论文与三维图表。', 'loading')
             self.run_panel.set_run_id(run.run_id)
+            self.run_panel.set_pause_operation(pause_operation)
             self.workspace.setCurrentWidget(self.run_panel)
             self.run_panel.start_operation(operation, resume_operation=resume_operation,
                                            cancel_operation=cancel_operation)
             self._refresh_delete_project_button()
+            self._refresh_parallel_indicators()
         except Exception as exc:
             revoke_consent()
+            self._project_sessions.pop(run.project_id, None)
             if self._active_run is run:
                 self._active_run = None
             self.run_panel.set_run_state(RunStatus.FAILED, '运行未能启动。')
             self._refresh_delete_project_button()
+            self._refresh_parallel_indicators()
             self._show_error(f'无法启动运行：{exc}')
 
     def _run_succeeded(self, result):
         self._refresh_edit_project_button()
         self._refresh_delete_project_button()
-        if not hasattr(result, 'artifacts'):
+        if (not hasattr(result, 'artifacts') or self._project is None
+                or getattr(result, 'project_id', self._project.project_id) != self._project.project_id):
             return
         if result.artifacts:
             self._start_artifact_review(result)
-            if result.pause_reason is not None:
-                _set_feedback(self.qa_summary, f'\u8fd0\u884c\u5df2\u6682\u505c\uff1a{result.pause_reason.value}\u3002\u6b63\u5728\u6821\u9a8c\u5df2\u751f\u6210\u4ea7\u7269\u3002', 'warning')
+            if getattr(result, 'pause_reason', None) is not None:
+                done = len({
+                    r.stage for r in getattr(result, 'stage_records', ())
+                    if r.status is StageStatus.COMPLETED
+                })
+                _set_feedback(
+                    self.qa_summary,
+                    f'已保存断点（已完成 {done}/{len(WORKFLOW_STAGES)} 阶段），正在整理已生成成果…',
+                    'warning',
+                )
         else:
-            items = []
-            if result.pause_reason is not None:
-                items.append(f'\u8fd0\u884c\u5df2\u6682\u505c\uff1a{result.pause_reason.value}')
-            items.append('\u672c\u6b21\u8fd0\u884c\u6ca1\u6709\u751f\u6210\u4ea7\u7269\u3002')
             self.artifact_list.clear()
             self.open_word_button.setEnabled(False)
-            _set_feedback(self.qa_summary, self._format_docx_qa_summary(None, tuple(items)), 'warning')
+            self._sync_export_ui(None, None)
+            done = len({
+                r.stage for r in getattr(result, 'stage_records', ())
+                if r.status is StageStatus.COMPLETED
+            })
+            next_stage = getattr(result, 'next_stage', None)
+            if next_stage is not None:
+                stage_name = _STAGE_TEXT.get(next_stage.value, next_stage.value)
+                _set_feedback(
+                    self.qa_summary,
+                    f'已保存断点（已完成 {done}/{len(WORKFLOW_STAGES)} 阶段，下一阶段：{stage_name}），'
+                    '切至「运行与审核」点击「继续运行」即可接续。',
+                    'warning',
+                )
+            else:
+                _set_feedback(self.qa_summary, '本次运行尚未产生论文成果文件。', 'neutral')
 
     def _start_artifact_review(self, state):
         if self._project is None:
@@ -1341,7 +2159,26 @@ class MainWindow(FluentWindow):
                     )
             except (OSError, TypeError, ValueError) as exc:
                 review_items.append(f'\u6a21\u677f\u4e0d\u53d7\u652f\u6301\u6216\u7ed3\u6784\u68c0\u67e5\u672a\u5b8c\u6210\uff1a{str(exc)[:500]}')
-        return _ArtifactReviewResult(tuple(rows), paper_path, report, tuple(review_items))
+        run_id_val = getattr(state, 'run_id', None)
+        resolved_run_root = (
+            validate_managed_path(project_root / '90_runs' / run_id_val)
+            if isinstance(run_id_val, str) and run_id_val
+            else None
+        )
+        completed_stages = len({
+            record.stage for record in getattr(state, 'stage_records', ())
+            if record.status is StageStatus.COMPLETED
+        })
+        return _ArtifactReviewResult(
+            tuple(rows),
+            paper_path,
+            report,
+            tuple(review_items),
+            run_root=resolved_run_root,
+            run_status=getattr(state, 'status', None),
+            completed_stages=completed_stages,
+            next_stage=getattr(state, 'next_stage', None),
+        )
 
     @staticmethod
     def _latest_template_mapping_version(project_root):
@@ -1404,6 +2241,236 @@ class MainWindow(FluentWindow):
         lines.append('Word \u9875\u9762\u6e32\u67d3\uff1a\u672a\u6267\u884c\u3002')
         return '\n'.join(lines)
 
+    @staticmethod
+    def _format_artifact_overview(result: _ArtifactReviewResult, export_paths: dict) -> tuple[str, str]:
+        """Return a concise, high-signal UI summary without boilerplate disclaimers."""
+        report = result.qa_report
+        paper_path = result.paper_path
+        if paper_path is None:
+            done = getattr(result, 'completed_stages', 0)
+            total = len(WORKFLOW_STAGES)
+            next_stage = getattr(result, 'next_stage', None)
+            if next_stage is not None:
+                stage_name = _STAGE_TEXT.get(next_stage.value, next_stage.value)
+                return (
+                    f'已保存断点（已完成 {done}/{total} 阶段，下一阶段：{stage_name}），'
+                    '切换至「运行与审核」点击「继续运行」即可接续。',
+                    'warning',
+                )
+            failed_checks = [item for item in result.review_items if '校验失败' in item]
+            if failed_checks:
+                return failed_checks[0], 'error'
+            return f'已完成 {done}/{total} 个阶段，尚未生成最终论文文件。', 'neutral'
+
+        highlights = []
+        if report is not None:
+            if report.content_character_count:
+                highlights.append(f'正文 {report.content_character_count:,} 字')
+            if report.equation_count:
+                highlights.append(f'公式 {report.equation_count} 个')
+            if report.flowchart_count:
+                highlights.append(f'流程图 {report.flowchart_count} 张')
+            if report.table_character_count:
+                highlights.append(f'表格 {report.table_character_count:,} 字')
+        ready_formats = ['Word']
+        if export_paths.get('pdf'):
+            ready_formats.append('国赛 PDF')
+        if export_paths.get('latex_dir'):
+            ready_formats.append('国赛 LaTeX')
+        if export_paths.get('excel_3d'):
+            ready_formats.append('Excel 三维图')
+        if export_paths.get('drawio_dir'):
+            ready_formats.append('Draw.io 流程图')
+        if export_paths.get('charts_3d_dir'):
+            ready_formats.append('三维可视化图')
+
+        issues = []
+        if report is not None:
+            if not report.package_valid or report.package_errors:
+                issues.append('DOCX 包结构异常')
+            if report.missing_sections:
+                issues.append('缺少章节：' + '、'.join(report.missing_sections[:3]))
+            if report.unresolved_placeholders:
+                issues.append(f'未替换占位符 {len(report.unresolved_placeholders)} 处')
+            if report.missing_figures:
+                issues.append(f'缺失图表 {len(report.missing_figures)} 处')
+
+        headline = '论文成果已就绪' if not issues else '论文已生成（存在待修正项）'
+        parts = [headline]
+        if highlights:
+            parts.append(' · '.join(highlights))
+        parts.append('已就绪格式：' + ' / '.join(ready_formats))
+        if issues:
+            parts.append('待处理：' + '；'.join(issues))
+            return ' | '.join(parts), 'warning'
+        return ' | '.join(parts), 'success'
+
+    @staticmethod
+    def _detect_export_artifacts(run_root: Path | None, paper_path: Path | None) -> dict[str, Path | None]:
+        found: dict[str, Path | None] = {
+            'paper_complete': None,
+            'pdf': None,
+            'latex_dir': None,
+            'excel_3d': None,
+            'drawio_dir': None,
+            'charts_3d_dir': None,
+        }
+        if run_root is None or not run_root.is_dir():
+            return found
+        complete_docx = run_root / '60_paper' / 'paper-complete.docx'
+        if complete_docx.is_file():
+            found['paper_complete'] = complete_docx
+        for pdf_name in ('paper-cumcm.pdf', 'paper-word.pdf'):
+            candidate = run_root / '60_paper' / pdf_name
+            if candidate.is_file() and candidate.stat().st_size > 1024:
+                found['pdf'] = candidate
+                break
+        latex_dir = run_root / '60_paper' / 'latex'
+        if (latex_dir / 'main.tex').is_file():
+            found['latex_dir'] = latex_dir
+        excel_3d = run_root / '40_results' / 'paper-charts-3d.xlsx'
+        if excel_3d.is_file():
+            found['excel_3d'] = excel_3d
+        drawio_dir = run_root / '50_figures' / 'drawio'
+        if drawio_dir.is_dir() and any(drawio_dir.glob('*.drawio')):
+            found['drawio_dir'] = drawio_dir
+        charts_3d_dir = run_root / '50_figures' / 'charts_3d'
+        if charts_3d_dir.is_dir() and any(charts_3d_dir.glob('*.png')):
+            found['charts_3d_dir'] = charts_3d_dir
+        return found
+
+    def _sync_export_ui(self, run_root: Path | None, paper_path: Path | None, *, status_text: str = ''):
+        self._current_run_root = run_root
+        self._current_paper_path = paper_path
+        found = self._detect_export_artifacts(run_root, paper_path)
+        self._current_export_paths = found
+        has_paper = paper_path is not None and run_root is not None
+        self.export_bundle_button.setEnabled(has_paper)
+        self.open_pdf_button.setEnabled(found['pdf'] is not None)
+        if hasattr(self, 'template_view'):
+            summary = status_text
+            if not summary:
+                if not has_paper:
+                    summary = '当前项目尚无已生成的论文；请先完成论文撰写阶段后再一键导出。'
+                elif found['pdf'] is not None and found['latex_dir'] is not None:
+                    summary = '已生成国赛标准 LaTeX 源码、完整 Word、编译 PDF、Draw.io 流程图与三维图表，可直接打开交付。'
+                else:
+                    summary = '已检测到 Word 论文，点击「一键生成国赛 LaTeX / Word / PDF」即可打包全部交付文件与三维图。'
+            self.template_view.set_export_state(
+                has_paper=has_paper,
+                pdf_path=found['pdf'],
+                latex_dir=found['latex_dir'],
+                excel_3d_path=found['excel_3d'],
+                drawio_dir=found['drawio_dir'],
+                status_text=summary,
+            )
+        return found
+
+    def _populate_friendly_artifact_list(self, result: _ArtifactReviewResult, found: dict[str, Path | None]):
+        self.artifact_list.clear()
+        added_paths: set[str] = set()
+
+        def _add_item(label: str, path: Path | None, tip: str = ''):
+            item = QListWidgetItem(label)
+            if path is not None:
+                item.setData(Qt.ItemDataRole.UserRole, str(path))
+                added_paths.add(str(path))
+            if tip:
+                item.setToolTip(tip)
+            self.artifact_list.addItem(item)
+
+        if found.get('pdf') is not None:
+            _add_item(
+                f'国赛标准 PDF 论文（{found["pdf"].name}）  ·  双击打开',
+                found['pdf'],
+                str(found['pdf']),
+            )
+        if found.get('paper_complete') is not None:
+            _add_item(
+                '完整 Word 论文（含三维图与 Draw.io 流程图）  ·  双击打开',
+                found['paper_complete'],
+                str(found['paper_complete']),
+            )
+        elif result.paper_path is not None:
+            _add_item(
+                f'Word 论文（{result.paper_path.name}）  ·  双击打开',
+                result.paper_path,
+                str(result.paper_path),
+            )
+        if found.get('latex_dir') is not None:
+            _add_item(
+                '国赛 LaTeX 源码包（cumcmthesis.cls + main.tex）  ·  双击打开目录',
+                found['latex_dir'],
+                str(found['latex_dir']),
+            )
+        if found.get('excel_3d') is not None:
+            _add_item(
+                'Excel 三维图表工作簿（paper-charts-3d.xlsx）  ·  双击打开',
+                found['excel_3d'],
+                str(found['excel_3d']),
+            )
+        if found.get('drawio_dir') is not None:
+            count = len(list(found['drawio_dir'].glob('*.drawio')))
+            _add_item(
+                f'Draw.io 流程图源文件（共 {count} 个）  ·  双击打开目录',
+                found['drawio_dir'],
+                str(found['drawio_dir']),
+            )
+        if found.get('charts_3d_dir') is not None:
+            count = len(list(found['charts_3d_dir'].glob('*.png')))
+            _add_item(
+                f'三维可视化图表（共 {count} 张 PNG）  ·  双击打开目录',
+                found['charts_3d_dir'],
+                str(found['charts_3d_dir']),
+            )
+
+        stage_labels = []
+        figure_count = 0
+        table_count = 0
+        code_count = 0
+        failed_count = 0
+        for kind, relative_path, path, verified in result.artifacts:
+            if not verified:
+                failed_count += 1
+                _add_item(f'校验异常：{Path(relative_path).name}', path, relative_path)
+                continue
+            if kind == 'figure':
+                figure_count += 1
+            elif kind == 'table':
+                table_count += 1
+            elif kind == 'code':
+                code_count += 1
+            elif kind != 'paper':
+                for stage_key, stage_name in _STAGE_TEXT.items():
+                    if f'/{stage_key}/' in relative_path.replace('\\', '/') and stage_name not in stage_labels:
+                        stage_labels.append(stage_name)
+        run_root = getattr(result, 'run_root', None)
+        if figure_count or table_count or code_count:
+            summary_bits = []
+            if figure_count:
+                summary_bits.append(f'图表 {figure_count} 张')
+            if table_count:
+                summary_bits.append(f'数据表 {table_count} 份')
+            if code_count:
+                summary_bits.append(f'求解代码 {code_count} 份')
+            _add_item(
+                '计算与可视化成果：' + ' · '.join(summary_bits) + '  ·  双击打开目录',
+                run_root,
+                str(run_root or ''),
+            )
+        if stage_labels:
+            _add_item(
+                f'已保存阶段检查点（{len(stage_labels)} 项）：' + '、'.join(stage_labels[:6])
+                + (' 等' if len(stage_labels) > 6 else ''),
+                run_root,
+                '已完成并通过 SHA-256 校验的断点检查点',
+            )
+        elif self.artifact_list.count() == 0 and failed_count == 0 and result.artifacts:
+            _add_item(
+                f'已验证运行产物（共 {len(result.artifacts)} 项）',
+                run_root,
+            )
+
     def _artifact_review_succeeded(self, token, result):
         if (token != self._artifact_review_generation
                 or not self._artifact_review_context_is_current(token)):
@@ -1412,13 +2479,7 @@ class MainWindow(FluentWindow):
         evidence_by_path = {
             item.relative_path: item for item in self._artifact_review_evidence_by_token.get(token, ())
         }
-        self.artifact_list.clear()
         for kind, relative_path, path, verified in result.artifacts:
-            state = '\u54c8\u5e0c\u6821\u9a8c\u901a\u8fc7' if verified else '\u672a\u9a8c\u8bc1'
-            item = QListWidgetItem(f'{kind.upper()}  {relative_path}  \uff08{state}\uff09')
-            if path is not None:
-                item.setData(Qt.ItemDataRole.UserRole, str(path))
-            self.artifact_list.addItem(item)
             evidence = evidence_by_path.get(relative_path)
             if evidence is not None:
                 review_status = 'passed' if verified else 'failed'
@@ -1433,9 +2494,9 @@ class MainWindow(FluentWindow):
                         review_summary += '；Word 结构检查未通过'
                     elif report.structural_status == 'review_required':
                         review_status = 'warning'
-                        review_summary += '；Word 结构需要人工复核'
+                        review_summary += '；Word 结构检查存在提示项'
                     else:
-                        review_summary += '；Word 结构检查完成，仍需人工复核'
+                        review_summary += '；Word 结构检查通过'
                 self.run_panel.run_timeline.set_artifact_review_status(
                     evidence.evidence_id, review_status, review_summary,
                 )
@@ -1449,12 +2510,13 @@ class MainWindow(FluentWindow):
                         detail=review_summary,
                     )
         paper_path = result.paper_path
-        self.open_word_button.setEnabled(paper_path is not None)
-        self.open_word_button.setProperty('paperPath', '' if paper_path is None else str(paper_path))
-        state = ('error' if result.qa_report is None or not result.qa_report.package_valid
-                 or result.qa_report.structural_status == 'failed' else 'warning')
-        _set_feedback(self.qa_summary,
-                      self._format_docx_qa_summary(result.qa_report, result.review_items), state)
+        found = self._sync_export_ui(getattr(result, 'run_root', None), paper_path)
+        self._populate_friendly_artifact_list(result, found)
+        display_word = found.get('paper_complete') or paper_path
+        self.open_word_button.setEnabled(display_word is not None)
+        self.open_word_button.setProperty('paperPath', '' if display_word is None else str(display_word))
+        summary_text, state = self._format_artifact_overview(result, found)
+        _set_feedback(self.qa_summary, summary_text, state)
 
     def _artifact_review_failed(self, token, message):
         if (token != self._artifact_review_generation
@@ -1475,8 +2537,112 @@ class MainWindow(FluentWindow):
                     detail='产物审核失败。',
                 )
         self.open_word_button.setEnabled(False)
-        _set_feedback(self.qa_summary, self._format_docx_qa_summary(
-            None, (f'\u4ea7\u7269\u68c0\u67e5\u5931\u8d25\uff1a{str(message)[:1000]}',)), 'error')
+        self._sync_export_ui(None, None)
+        _set_feedback(self.qa_summary, f'产物检查失败：{str(message)[:300]}', 'error')
+
+    def _open_artifact_item(self, item):
+        raw = item.data(Qt.ItemDataRole.UserRole)
+        if not raw:
+            return
+        self._open_managed_target(Path(raw), '成果文件')
+
+    def _open_managed_target(self, target: Path | None, label: str):
+        if target is None:
+            self._show_error(f'尚未生成{label}，请先点击「导出 LaTeX / Word / PDF」。')
+            return
+        try:
+            path = validate_managed_path(Path(target))
+            if not path.exists():
+                raise ValueError(f'{label}不存在。')
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except (OSError, ValueError) as exc:
+            self._show_error(f'无法打开{label}：{exc}')
+
+    def _open_exported_pdf(self):
+        self._open_managed_target(self._current_export_paths.get('pdf'), '国赛标准 PDF 论文')
+
+    def _open_exported_latex_dir(self):
+        self._open_managed_target(self._current_export_paths.get('latex_dir'), '国赛 LaTeX 源码目录')
+
+    def _open_exported_excel_3d(self):
+        self._open_managed_target(self._current_export_paths.get('excel_3d'), 'Excel 三维图表工作簿')
+
+    def _open_exported_drawio_dir(self):
+        self._open_managed_target(self._current_export_paths.get('drawio_dir'), 'Draw.io 流程图目录')
+
+    def _export_complete_bundle(self):
+        if self._current_run_root is None or self._current_paper_path is None:
+            self._show_error('当前项目还没有已生成的 Word 论文，请先完成论文运行。')
+            return
+        run_root = self._current_run_root
+        paper_path = self._current_paper_path
+        project_title = self._project.title if self._project is not None else '数学建模竞赛论文'
+        self._export_generation += 1
+        token = self._export_generation
+        self.export_bundle_button.setEnabled(False)
+        self.template_view.set_export_busy(True, '正在后台生成 Draw.io 流程图、Excel/3D 图表、国赛 LaTeX 源码与 PDF…')
+        _set_feedback(self.qa_summary, '正在一键生成国赛 LaTeX / Word / PDF 与三维图表…', 'loading')
+
+        def _work(_cancel, _emit):
+            return export_complete_paper_bundle(
+                run_root,
+                paper_path,
+                compile_pdf=True,
+                enable_excel_com=True,
+            )
+
+        worker = FunctionWorker(_work)
+        signals = worker.signals
+        self._export_workers[token] = (worker, signals, run_root, paper_path)
+        signals.succeeded.connect(lambda bundle, token=token: self._export_bundle_succeeded(token, bundle))
+        signals.failed.connect(lambda msg, token=token: self._export_bundle_failed(token, msg))
+        signals.finished.connect(lambda token=token: self._export_bundle_finished(token))
+        self.thread_pool.start(worker)
+
+    def _export_bundle_succeeded(self, token, bundle):
+        if token != self._export_generation:
+            return
+        entry = self._export_workers.get(token)
+        run_root = entry[2] if entry is not None else self._current_run_root
+        paper_path = entry[3] if entry is not None else self._current_paper_path
+        bits = []
+        if bundle.latex_main_path is not None:
+            bits.append('国赛 LaTeX')
+        if bundle.complete_docx_path is not None:
+            bits.append('完整 Word')
+            self.open_word_button.setEnabled(True)
+            self.open_word_button.setProperty('paperPath', str(bundle.complete_docx_path))
+        if bundle.pdf_path is not None:
+            bits.append(f'PDF（{bundle.pdf_engine}）')
+        visuals = getattr(bundle, 'visuals', None)
+        if visuals is not None:
+            if visuals.excel_workbook is not None:
+                bits.append('Excel 三维图')
+            if visuals.drawio_files:
+                bits.append(f'Draw.io 图 {len(visuals.drawio_files)} 张')
+            if visuals.figures_3d:
+                bits.append(f'三维图表 {len(visuals.figures_3d)} 张')
+        status_text = '一键导出完成：' + ' · '.join(bits) if bits else '导出已完成。'
+        found = self._sync_export_ui(run_root, paper_path, status_text=status_text)
+        _set_feedback(self.qa_summary, status_text, 'success')
+        dummy_result = _ArtifactReviewResult(
+            (), paper_path, None, (), run_root=run_root,
+        )
+        self._populate_friendly_artifact_list(dummy_result, found)
+
+    def _export_bundle_failed(self, token, message):
+        if token != self._export_generation:
+            return
+        self.template_view.set_export_busy(False, f'一键导出失败：{str(message)[:300]}')
+        self.export_bundle_button.setEnabled(self._current_paper_path is not None)
+        _set_feedback(self.qa_summary, f'一键导出失败：{str(message)[:300]}', 'error')
+
+    def _export_bundle_finished(self, token):
+        entry = self._export_workers.pop(token, None)
+        if entry is not None:
+            entry[1].deleteLater()
+        self.template_view.set_export_busy(False)
+        self.export_bundle_button.setEnabled(self._current_paper_path is not None)
 
     def _artifact_review_finished(self, token):
         entry = self._artifact_review_workers.pop(token, None)
@@ -1502,6 +2668,9 @@ class MainWindow(FluentWindow):
         self._refresh_edit_project_button()
         self._refresh_delete_project_button()
         _set_feedback(self.qa_summary, f'\u8fd0\u884c\u5931\u8d25\uff1a{message}', 'error')
+        if (self._active_run is not None and self._project is not None
+                and self._active_run.project_id == self._project.project_id):
+            self._select_project(failed_run_id=self._active_run.run_id)
 
     def _run_state_changed(self, status):
         self._refresh_delete_project_button()
@@ -1524,6 +2693,16 @@ class MainWindow(FluentWindow):
         self.settings_view.deepseek_model_button.setToolTip(
             '本次 DeepSeek 运行结束后才能更改模型与推理强度。'
             if deepseek_run_active else ''
+        )
+        agy_run = self._active_run is not None and self._active_run.provider is Provider.AGY
+        agy_run_active = agy_run and (
+            self.run_panel.active_worker is not None
+            or status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED)
+        )
+        self.settings_view.agy_model_button.setEnabled(not agy_run_active)
+        self.settings_view.agy_model_button.setToolTip(
+            '本次 AGY 运行结束后才能更改模型与推理强度。'
+            if agy_run_active else ''
         )
 
     def _open_selected_word(self):
@@ -1741,11 +2920,137 @@ class MainWindow(FluentWindow):
             _worker, signals = entry
             signals.deleteLater()
 
+    def _start_agy_probe(self):
+        if self.agy_probe is None:
+            self.settings_view.set_agy_probe_failure()
+            return
+        self.settings_view.set_agy_probe_pending()
+        self._agy_probe_generation += 1
+        token = self._agy_probe_generation
+
+        def verify(cancel, _emit):
+            verify_connection = getattr(self.agy_probe, 'verify_connection', None)
+            if not callable(verify_connection):
+                raise RuntimeError('AGY 固定连接 canary 接口不可用。')
+            return verify_connection(Provider.AGY, cancel)
+
+        worker = FunctionWorker(verify)
+        signals = worker.signals
+        self._agy_probe_workers[token] = (worker, signals)
+        signals.succeeded.connect(
+            lambda result, token=token: self._agy_probe_succeeded(token, result))
+        signals.failed.connect(
+            lambda _message, token=token: self._agy_probe_failed(token))
+        signals.finished.connect(lambda token=token: self._agy_probe_finished(token))
+        try:
+            self.thread_pool.start(worker)
+        except Exception:
+            worker.cancel()
+            self._agy_probe_workers.pop(token, None)
+            self.settings_view.set_agy_probe_failure()
+
+    def _agy_probe_succeeded(self, token, result):
+        if token != self._agy_probe_generation or self._window_closing:
+            return
+        status = getattr(result, 'status', result)
+        if not isinstance(status, ProviderStatus) or status.provider is not Provider.AGY:
+            self.settings_view.set_agy_probe_failure()
+            return
+        self.settings_view.set_agy_probe_status(status)
+
+    def _agy_probe_failed(self, token):
+        if token == self._agy_probe_generation and not self._window_closing:
+            self.settings_view.set_agy_probe_failure()
+
+    def _agy_probe_finished(self, token):
+        entry = self._agy_probe_workers.pop(token, None)
+        if entry is not None:
+            _worker, signals = entry
+            signals.deleteLater()
+
+    def _open_agy_model_settings(self):
+        preference_error = False
+        try:
+            preference = self.agy_model_preferences.load()
+        except AgyModelPreferenceError:
+            preference = None
+            preference_error = True
+        dialog = AgyModelDialog(
+            self.agy_model_preferences, preference, self,
+            preference_error=preference_error,
+        )
+        key = id(dialog)
+        self._agy_model_dialogs.add(key)
+        dialog.load_requested.connect(
+            lambda dialog=dialog: self._start_agy_model_load(dialog),
+        )
+        dialog.preference_saved.connect(self.settings_view.set_agy_model_preference)
+        self._start_agy_model_load(dialog)
+        try:
+            dialog.exec()
+        finally:
+            self._agy_model_dialogs.discard(key)
+            entry = self._agy_model_workers.get(key)
+            if entry is not None:
+                entry[1].cancel()
+            dialog.deleteLater()
+
+    def _start_agy_model_load(self, dialog):
+        if self._window_closing:
+            return
+        dialog.set_loading()
+        key = id(dialog)
+        previous = self._agy_model_workers.get(key)
+        if previous is not None:
+            previous[1].cancel()
+        worker = FunctionWorker(
+            lambda cancel, _emit: self.agy_model_service.list_models(cancel),
+        )
+        signals = worker.signals
+        self._agy_model_workers[key] = (dialog, worker, signals)
+        signals.succeeded.connect(
+            lambda models, key=key, worker=worker:
+                self._agy_model_load_succeeded(key, worker, models),
+        )
+        signals.failed.connect(
+            lambda message, key=key, worker=worker:
+                self._agy_model_load_failed(key, worker, message),
+        )
+        signals.finished.connect(
+            lambda key=key, worker=worker: self._agy_model_load_finished(key, worker),
+        )
+        try:
+            self.thread_pool.start(worker)
+        except Exception as exc:
+            worker.cancel()
+            self._agy_model_workers.pop(key, None)
+            dialog.set_load_error(str(exc))
+
+    def _agy_model_load_succeeded(self, key, worker, models):
+        entry = self._agy_model_workers.get(key)
+        if (entry is None or entry[1] is not worker or key not in self._agy_model_dialogs
+                or self._window_closing):
+            return
+        entry[0].set_models(models)
+
+    def _agy_model_load_failed(self, key, worker, message):
+        entry = self._agy_model_workers.get(key)
+        if (entry is None or entry[1] is not worker or key not in self._agy_model_dialogs
+                or self._window_closing):
+            return
+        entry[0].set_load_error(message)
+
+    def _agy_model_load_finished(self, key, worker):
+        entry = self._agy_model_workers.get(key)
+        if entry is not None and entry[1] is worker:
+            self._agy_model_workers.pop(key, None)
+            entry[2].deleteLater()
+
     def _provider_changed(self, status):
         self._set_run_enabled(self._project is not None and bool(self._sources)
                               and not self._run_review_pending)
         self.run_button.setToolTip(status.message)
-        if self._active_run is None and self.run_panel.active_worker is None:
+        if self._active_run is None and self.run_panel.active_worker is None and not self.run_panel.run_id:
             self.run_panel.set_provider(status.provider)
 
     def _show_artifact_review(self):
@@ -1770,17 +3075,39 @@ class MainWindow(FluentWindow):
             self._show_error('正在删除项目，请等待完成后再关闭窗口。')
             event.ignore()
             return
+        # Gracefully pause all running parallel sessions so checkpoints save as PAUSED (not CANCELLED)
+        running_sessions = []
+        for session in tuple(self._project_sessions.values()):
+            session.pause_event.set()
+            if session.worker is not None:
+                running_sessions.append(session)
+                if hasattr(session.worker, 'cancel'):
+                    session.worker.cancel()
+            self._persist_session_memory(session)
         if self.run_panel.active_worker is not None:
             self.run_panel.cancel()
-        run_id = self._deepseek_consent_run_id
-        if run_id is not None:
-            client = self._provider_client(Provider.DEEPSEEK)
+        if running_sessions:
+            # Give active workers a brief moment to commit their PAUSED checkpoint cleanly.
+            deadline = time.monotonic() + 1.2
+            while any(s.worker is not None for s in running_sessions) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        for session in running_sessions:
+            if session.status is RunStatus.RUNNING:
+                session.status = RunStatus.PAUSED
+            self._persist_session_memory(session)
+        # Revoke all active DeepSeek consents cleanly
+        consents_to_revoke = dict(self._deepseek_consents)
+        if self._deepseek_consent_run_id is not None and self._deepseek_consent_run_id not in consents_to_revoke:
+            consents_to_revoke[self._deepseek_consent_run_id] = self._provider_client(Provider.DEEPSEEK)
+        for run_id, client in consents_to_revoke.items():
             revoke = getattr(client, 'revoke_chargeable_requests', None)
             try:
                 if not callable(revoke):
                     raise RuntimeError('DeepSeek 授权客户端不可用。')
                 revoke(run_id)
-                self._deepseek_consent_run_id = None
+                self._deepseek_consents.pop(run_id, None)
+                if self._deepseek_consent_run_id == run_id:
+                    self._deepseek_consent_run_id = None
             except Exception as exc:
                 self._show_error(f'无法撤销 DeepSeek 本次运行授权：{exc}')
                 event.ignore()
@@ -1792,7 +3119,39 @@ class MainWindow(FluentWindow):
             worker.cancel()
         for _dialog, worker, _signals in tuple(self._deepseek_model_workers.values()):
             worker.cancel()
+        for worker, _signals in tuple(self._agy_probe_workers.values()):
+            worker.cancel()
+        for _dialog, worker, _signals in tuple(self._agy_model_workers.values()):
+            worker.cancel()
+        for worker, _signals, _rr, _pp in tuple(self._export_workers.values()):
+            worker.cancel()
+        if hasattr(self, '_harmony_backdrop'):
+            self._harmony_backdrop.stop()
         super().closeEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Keep the frosted glass top bar full-width edge-to-edge (no 46px FluentWindow cutout).
+        title_bar = getattr(self, 'titleBar', None)
+        if title_bar is not None:
+            title_bar.move(0, 0)
+            title_bar.resize(self.width(), title_bar.height())
+            title_bar.raise_()
+
+    def paintEvent(self, event):
+        backdrop = getattr(self, '_harmony_backdrop', None)
+        phase = backdrop.phase if backdrop is not None else 0.65
+        mouse = backdrop.mouse_norm if backdrop is not None else (0.5, 0.25)
+        painter = QPainter(self)
+        paint_harmony_aurora(
+            painter,
+            self.rect(),
+            phase=phase,
+            mouse_norm=mouse,
+            show_grid=True,
+            show_beams=True,
+        )
+        painter.end()
 
     def _show_error(self, message):
         MessageBox('操作未完成', str(message)[:2000], self).exec()

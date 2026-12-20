@@ -116,7 +116,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_status_without_ephemeral_evidence_cannot_be_displayed_as_ready(self):
         caps=AdapterCapabilities(True,True,True,'provider_transport_only','cli_native_only','text_only')
-        status=ProviderStatus(Provider.CODEX,'codex','0.159.3',True,None,'forged',caps,True)
+        status=ProviderStatus(Provider.CODEX,'codex','0.170.0',True,None,'forged',caps,True)
         with patch.object(self.service._probe,'verify',return_value=ProbeAssessment(status)):
             result=self.service.probe(Provider.CODEX)
         self.assertFalse(result.available)
@@ -126,7 +126,7 @@ class ServiceTests(unittest.TestCase):
         home = self.root / 'native-auth/codex'
         home.mkdir(parents=True)
         install = PinnedInstallation(Provider.CODEX, self.install, Path(sys.executable), home,
-                                     '0.159.3', 'a' * 64)
+                                     '0.170.0', 'a' * 64)
         now = time.monotonic()
         status = ProviderStatus(
             Provider.CODEX, str(install.executable), install.version, False,

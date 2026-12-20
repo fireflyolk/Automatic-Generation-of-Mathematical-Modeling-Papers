@@ -83,6 +83,16 @@ _MARKERS = (
         re.I,
     ),
     re.compile(
+        r'(?:不能|无法|难以|尚难|尚不能|不可|不宜|暂无法|无法直接|不敢).{0,14}'
+        r'(?:断言|断定|下定论|作出确定判断|给出确定结论|完全确认|保证结果)',
+        re.I,
+    ),
+    re.compile(r'(?:结果|结论|数值|方案).{0,16}仅供参考', re.I),
+    re.compile(
+        r'\b(?:cannot|unable to|hard to)\s+(?:assert|conclude definitively|guarantee)\b',
+        re.I,
+    ),
+    re.compile(
         r'\b(?:values|numbers|results|diagnostics).{0,50}'
         r'(?:from|based on|derived from).{0,50}'
         r'(?:the supplied|provided|validated|application|run|workflow).{0,32}'

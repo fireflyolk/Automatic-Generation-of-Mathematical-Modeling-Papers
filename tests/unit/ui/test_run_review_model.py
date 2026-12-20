@@ -22,7 +22,7 @@ APP = None
 
 def ready_status():
     return ProviderStatus(
-        Provider.CODEX, 'codex.exe', '0.159.3', True, None, '能力检查通过。',
+        Provider.CODEX, 'codex.exe', '0.170.0', True, None, '能力检查通过。',
         AdapterCapabilities(True, True, True, 'provider_transport_only', 'cli_native_only',
                             'text_only_no_environment'), True,
     )
@@ -37,7 +37,7 @@ def unavailable_status():
 
 def codex_capabilities_unverified_status():
     return ProviderStatus(
-        Provider.CODEX, 'codex.exe', '0.159.3', False, UnavailableReason.CAPABILITIES_UNVERIFIED,
+        Provider.CODEX, 'codex.exe', '0.170.0', False, UnavailableReason.CAPABILITIES_UNVERIFIED,
         'Codex 能力及隔离预检未通过。', AdapterCapabilities(), False,
     )
 
@@ -114,7 +114,7 @@ class RunReviewModelTests(unittest.TestCase):
 
     def test_codex_ready_requires_the_verified_no_environment_tool_profile(self):
         legacy = ProviderStatus(
-            Provider.CODEX, 'codex.exe', '0.159.3', True, None, 'legacy profile',
+            Provider.CODEX, 'codex.exe', '0.170.0', True, None, 'legacy profile',
             AdapterCapabilities(True, True, True, 'provider_transport_only', 'cli_native_only',
                                 'text_only'), True,
         )

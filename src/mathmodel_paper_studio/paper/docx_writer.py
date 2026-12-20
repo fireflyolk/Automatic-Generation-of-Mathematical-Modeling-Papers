@@ -24,6 +24,7 @@ from mathmodel_paper_studio.paper.quality import problem_coverage_evidence
 from mathmodel_paper_studio.paper.review_metadata import (
     PaperReviewMetadata, REVIEW_PART, REVIEW_RELATIONSHIP, REVIEW_TARGET, encode_review_metadata,
 )
+from mathmodel_paper_studio.paper.limits import MAX_MANUSCRIPT_TABLE_COLUMNS
 from mathmodel_paper_studio.paper.standards import get_default_paper_standard
 from mathmodel_paper_studio.paper.template_inspector import TemplateInspection, inspect_template
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping, TemplateMappingError
@@ -124,8 +125,8 @@ class TextSection:
     subsections: tuple[SubsectionDraft, ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.paragraphs, (tuple, list)) or not self.paragraphs:
-            raise DocxWriteError('Text section requires at least one paragraph.')
+        if not isinstance(self.paragraphs, (tuple, list)):
+            raise DocxWriteError('Text section paragraphs are invalid.')
         paragraphs = tuple(_text(item) for item in self.paragraphs)
         evidence = _evidence_ids(self.evidence_ids)
         pending = tuple(_text(item) for item in self.pending_reviews)
@@ -136,6 +137,8 @@ class TextSection:
         subsections = tuple(self.subsections)
         if any(not isinstance(item, SubsectionDraft) for item in subsections):
             raise DocxWriteError('Text section contains an invalid subsection.')
+        if not paragraphs and not subsections:
+            raise DocxWriteError('Text section requires prose or a nonempty subsection.')
         object.__setattr__(self, 'paragraphs', paragraphs)
         object.__setattr__(self, 'evidence_ids', evidence)
         object.__setattr__(self, 'pending_reviews', pending)
@@ -238,9 +241,11 @@ class PaperDraft:
     equations: tuple[EquationDraft, ...] = ()
     title: str = '数学建模论文'
     keywords: tuple[str, ...] = ()
+    pending_reviews: tuple[str, ...] = ()
 
     def __post_init__(self):
-        for name in ('sections', 'tables', 'figures', 'pending_references', 'equations', 'keywords'):
+        for name in ('sections', 'tables', 'figures', 'pending_references', 'equations', 'keywords',
+                     'pending_reviews'):
             value = getattr(self, name)
             if not isinstance(value, (tuple, list)):
                 raise DocxWriteError(f'{name} must be a list or tuple.')
@@ -267,6 +272,9 @@ class PaperDraft:
         if len(self.pending_references) > 256:
             raise DocxWriteError('Too many pending references.')
         object.__setattr__(self, 'pending_references', tuple(_text(item) for item in self.pending_references))
+        if len(self.pending_reviews) > 256:
+            raise DocxWriteError('Too many pending paper reviews.')
+        object.__setattr__(self, 'pending_reviews', tuple(_text(item) for item in self.pending_reviews))
         object.__setattr__(self, 'title', _text(self.title))
         keywords = tuple(_text(item) for item in self.keywords)
         if len(keywords) > 32:
@@ -791,7 +799,7 @@ def _paper_review_metadata(draft, formatting_reviews=(), problem_coverage=()):
     result_evidence = problem_coverage_evidence(draft.sections, tuple(problem_coverage))
     scoped_evidence = tuple((item['problem_id'], tuple(item['evidence_ids'])) for item in result_evidence)
     return PaperReviewMetadata(
-        evidence, reviews + tuple(formatting_reviews), draft.pending_references,
+        evidence, tuple(draft.pending_reviews) + reviews + tuple(formatting_reviews), draft.pending_references,
         paper_body_character_count(draft), scoped_evidence,
     )
 
@@ -810,6 +818,10 @@ def _audit_text_values(block):
 
 
 def _replace_table(table, draft: TableDraft):
+    if len(draft.headers) > MAX_MANUSCRIPT_TABLE_COLUMNS:
+        raise DocxWriteError(
+            f'Manuscript tables may not exceed {MAX_MANUSCRIPT_TABLE_COLUMNS} columns.'
+        )
     rows = table.findall(_W + 'tr')
     if not rows:
         raise DocxWriteError('Mapped table has no header row to preserve.')

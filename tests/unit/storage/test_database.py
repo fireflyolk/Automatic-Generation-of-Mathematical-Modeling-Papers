@@ -20,7 +20,7 @@ class DatabaseTests(unittest.TestCase):
     def test_migration_is_repeatable_and_enables_foreign_keys(self):
         self.db.migrate()
         with self.db.connect() as connection:
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(connection.execute('PRAGMA foreign_keys').fetchone()[0], 1)
             tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({'projects', 'runs'}.issubset(tables))
@@ -71,8 +71,51 @@ class DatabaseTests(unittest.TestCase):
                            RunStatus.CREATED, '90_runs/deepseek_run')
         RunRepository(legacy).add(deepseek_run)
         self.assertEqual(RunRepository(legacy).get(deepseek_run.run_id), deepseek_run)
+        agy_run = Run('agy_run', project.project_id, Provider.AGY,
+                      RunStatus.CREATED, '90_runs/agy_run')
+        RunRepository(legacy).add(agy_run)
+        self.assertEqual(RunRepository(legacy).get(agy_run.run_id), agy_run)
         with legacy.connect() as connection:
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
+
+    def test_agy_provider_roundtrips_in_runs_table(self):
+        project = Project('agy_project', 'AGY', 'projects/agy_project')
+        self.projects.add(project)
+        run = Run('agy_run', project.project_id, Provider.AGY,
+                  RunStatus.CREATED, '90_runs/agy_run')
+        self.runs.add(run)
+        self.assertEqual(self.runs.get(run.run_id), run)
+
+    def test_v5_migration_adds_agy_and_preserves_existing_rows(self):
+        legacy = Database(AppPaths(self.paths.root / 'legacy-v5'))
+        from mathmodel_paper_studio.domain.models import canonical_directory_path
+        with legacy.connect() as connection:
+            connection.create_function('canonical_directory_path', 3, canonical_directory_path, deterministic=True)
+            connection.execute('''CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, relative_path TEXT NOT NULL,
+                path_key TEXT NOT NULL UNIQUE CHECK(path_key = canonical_directory_path(relative_path, 'projects', project_id)))''')
+            connection.execute('''CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(project_id),
+                provider TEXT NOT NULL CHECK(provider IN ('codex', 'claude', 'deepseek')),
+                status TEXT NOT NULL CHECK(status IN ('created','running','paused','completed','failed','cancelled')),
+                relative_path TEXT NOT NULL, checkpoint_sha256 TEXT,
+                path_key TEXT NOT NULL CHECK(path_key = canonical_directory_path(relative_path, '90_runs', run_id)),
+                UNIQUE(project_id,path_key))''')
+            connection.execute('CREATE INDEX runs_project_id ON runs(project_id)')
+            connection.execute('INSERT INTO projects VALUES (?, ?, ?, ?)',
+                               ('legacy5', 'Legacy v5', 'projects/legacy5', 'projects/legacy5'))
+            connection.execute('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)',
+                               ('ds_run', 'legacy5', 'deepseek', 'paused', '90_runs/ds_run', 'c' * 64, '90_runs/ds_run'))
+            connection.execute('PRAGMA user_version = 5')
+        legacy.migrate()
+        legacy.migrate()
+        self.assertEqual(RunRepository(legacy).get('ds_run').provider, Provider.DEEPSEEK)
+        self.assertEqual(RunRepository(legacy).get('ds_run').checkpoint_sha256, 'c' * 64)
+        agy_run = Run('agy_run', 'legacy5', Provider.AGY, RunStatus.CREATED, '90_runs/agy_run')
+        RunRepository(legacy).add(agy_run)
+        self.assertEqual(RunRepository(legacy).get('agy_run'), agy_run)
+        with legacy.connect() as connection:
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
 
     def test_transactional_run_update_rejects_stale_or_illegal_transitions(self):
         self.projects.add(Project('p', 'project', 'projects/p'))
@@ -164,7 +207,7 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(RecordConflictError):
             ProjectRepository(legacy).add(Project('legacy', 'Conflict', 'projects/legacy'))
         with legacy.connect() as connection:
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute('INSERT INTO projects (project_id, title, relative_path, path_key) VALUES (?, ?, ?, ?)',
                                    ('forged', 'Forged', 'projects/forged', 'different-key'))
@@ -223,7 +266,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(RunRepository(legacy).get('old_run'),
                          Run('old_run', 'legacy', Provider.CLAUDE, RunStatus.CREATED, '90_runs/old_run', 'b' * 64))
         with legacy.connect() as connection:
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(list(connection.execute('PRAGMA foreign_key_check')), [])
             self.assertEqual(connection.execute('SELECT path_key FROM projects').fetchone()[0], 'projects/legacy')
             self.assertEqual(connection.execute('SELECT path_key FROM runs').fetchone()[0], '90_runs/old_run')
@@ -256,7 +299,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(ProjectRepository(legacy).get('legacy').relative_path, 'projects/legacy')
         self.assertEqual(RunRepository(legacy).get('old_run').checkpoint_sha256, 'b' * 64)
         with legacy.connect() as connection:
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(list(connection.execute('PRAGMA foreign_key_check')), [])
 
     def test_v3_migration_mismatched_id_rolls_back_without_data_loss(self):

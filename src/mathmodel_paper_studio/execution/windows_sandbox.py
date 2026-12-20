@@ -17,6 +17,7 @@ from mathmodel_paper_studio.bootstrap.paths import (
 )
 from mathmodel_paper_studio.domain.models import StageStatus
 from mathmodel_paper_studio.execution.failure_summary import ExecutionFailureSummary
+from mathmodel_paper_studio.execution.limits import MAX_CALCULATION_OUTPUTS
 from mathmodel_paper_studio.execution.result_validation import ArtifactExpectation
 
 
@@ -360,6 +361,18 @@ class WindowsSandboxExecutor:
         except OSError:
             return True
 
+    @staticmethod
+    def _valid_output_plan(expected_outputs):
+        if (not isinstance(expected_outputs, (tuple, list)) or not expected_outputs
+                or len(expected_outputs) > MAX_CALCULATION_OUTPUTS
+                or any(not isinstance(item, ArtifactExpectation) for item in expected_outputs)):
+            return False
+        if any(Path(item.relative_path).name.casefold() == GUEST_RESULT_FILENAME.casefold()
+               for item in expected_outputs):
+            return False
+        names = [Path(item.relative_path).name.casefold() for item in expected_outputs]
+        return len(set(names)) == len(names)
+
     def execute(self, layout, script_path: Path, input_files: tuple[Path, ...],
                 expected_outputs: tuple[ArtifactExpectation, ...], *,
                 memory_mib: int, wall_seconds: float, artifact_bytes: int,
@@ -370,16 +383,10 @@ class WindowsSandboxExecutor:
         available, reason = self.available()
         if not available:
             return SandboxExecutionResult(StageStatus.PAUSED, False, reason)
-        if not expected_outputs or any(not isinstance(item, ArtifactExpectation) for item in expected_outputs):
-            return SandboxExecutionResult(StageStatus.PAUSED, False, '没有有效的计算输出计划。')
-        if any(Path(item.relative_path).name.casefold() == GUEST_RESULT_FILENAME.casefold()
-               for item in expected_outputs):
-            return SandboxExecutionResult(StageStatus.PAUSED, False, '计算输出占用了保留结果记录名。')
-        if len(expected_outputs) > 16 or len({Path(item.relative_path).name.casefold()
-                                               for item in expected_outputs}) != len(expected_outputs):
+        if not self._valid_output_plan(expected_outputs):
             return SandboxExecutionResult(StageStatus.PAUSED, False, '计算输出计划无效。')
-        if not isinstance(input_files, tuple) or not input_files:
-            return SandboxExecutionResult(StageStatus.PAUSED, False, '缺少已选择的计算输入。')
+        if not isinstance(input_files, tuple):
+            return SandboxExecutionResult(StageStatus.PAUSED, False, '计算输入清单无效。')
         if expected_input_hashes is not None and (
                 not isinstance(expected_input_hashes, tuple)
                 or len(expected_input_hashes) != len(input_files)
@@ -567,7 +574,10 @@ class WindowsSandboxExecutor:
                 self._bounded_copy(source, target, artifact_bytes)
             report = ResultValidator(layout).validate(expected_outputs)
             if report.stage_status is not StageStatus.COMPLETED:
-                failure_summary = ExecutionFailureSummary('OutputValidationError', None, None)
+                failure_summary = ExecutionFailureSummary(
+                    'OutputValidationError', None, None,
+                    validation_issues=report.issues,
+                )
                 return SandboxExecutionResult(StageStatus.PAUSED, True,
                                               '计算已运行，但输出没有通过 CSV/PNG 结构校验。 '
                                               + failure_summary.display_text(),

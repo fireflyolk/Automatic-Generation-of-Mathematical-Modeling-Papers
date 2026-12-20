@@ -23,6 +23,7 @@ from mathmodel_paper_studio.agents.live_probe import (
     isolated_native_environment,
 )
 from mathmodel_paper_studio.agents.preflight import Provider
+from mathmodel_paper_studio.agents.codex_cli_release import CODEX_CLI_VERSION
 from mathmodel_paper_studio.agents.process_runner import ProcessLimits
 from mathmodel_paper_studio.agents.providers.codex_cli import (
     CODEX_DISABLED_FEATURES,
@@ -42,6 +43,11 @@ _MAX_OUTPUT_SCHEMA_BYTES = 256 * 1024
 _MAX_LINE_BYTES = 1024 * 1024
 _MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 _MAX_RECORDS = 8192
+_MAX_STREAM_DELTAS = 65536
+_STREAM_DELTA_METHODS = frozenset({
+    'item/agentMessage/delta', 'item/plan/delta',
+    'item/reasoning/textDelta', 'item/reasoning/summaryTextDelta',
+})
 _MAX_VALUE_NODES = 20000
 _MAX_DEPTH = 24
 _MAX_EVENTS = 2048
@@ -50,7 +56,8 @@ _MODEL_PAGE_SIZE = 100
 _MAX_MODEL_PAGES = 10
 _MAX_MODEL_COUNT = _MODEL_PAGE_SIZE * _MAX_MODEL_PAGES
 _MAX_MODEL_CURSOR_BYTES = 512
-_MAX_WALL_SECONDS = 300
+_DEFAULT_WALL_SECONDS = 900
+_MAX_WALL_SECONDS = 1800
 _ADDITIONAL_DISABLED_FEATURES = (
     'agent_message_board', 'multi_agent_v2', 'guardianv2', 'token_budget',
 )
@@ -93,6 +100,10 @@ _CONNECTION_PROMPT = (
 class CodexAppServerError(ValueError):
     """A bounded local policy or app-server protocol check failed."""
 
+    def __init__(self, message, *, diagnostic_code='codex_protocol_error'):
+        super().__init__(message)
+        self.diagnostic_code = diagnostic_code
+
 
 class CodexAppServerBlockedError(CodexAppServerError):
     """The app-server attempted a host action outside the text-only contract."""
@@ -129,7 +140,7 @@ class CodexPolicyObservation:
     def verified(self) -> bool:
         """Whether the declared app-server policy passed; not OS confinement."""
         return all((
-            self.cli_version == '0.159.3',
+            self.cli_version == CODEX_CLI_VERSION,
             self.effective_config_verified,
             self.memories_disabled,
             self.history_notes_disabled,
@@ -268,7 +279,7 @@ def _rpc_identifier(value):
 
 @dataclass(frozen=True)
 class _Limits:
-    wall_seconds: float = _MAX_WALL_SECONDS
+    wall_seconds: float = _DEFAULT_WALL_SECONDS
     process_memory_bytes: int = 1024 ** 3
     job_memory_bytes: int = 1024 ** 3
     active_processes: int = 1
@@ -288,6 +299,7 @@ class _Session:
         self.stderr_bytes = 0
         self.eof = set()
         self.records = 0
+        self.stream_deltas = 0
         self.next_id = 0
         self.notifications = deque()
         self.completed_items = []
@@ -299,9 +311,11 @@ class _Session:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise CodexAppServerError('Codex generation was cancelled.')
         if time.monotonic() >= self.deadline:
-            raise CodexAppServerError('Codex app-server exceeded the execution time limit.')
+            raise CodexAppServerError('Codex app-server exceeded the execution time limit.',
+                                      diagnostic_code='codex_timeout')
         if self.process.poll() is not None:
-            raise CodexAppServerError('Codex app-server exited before completing the request.')
+            raise CodexAppServerError('Codex app-server exited before completing the request.',
+                                      diagnostic_code='codex_process_exited')
 
     def _send(self, value):
         self.check_live()
@@ -352,8 +366,6 @@ class _Session:
     def notify(self, method, params):
         if not isinstance(method, str) or type(params) is not dict:
             raise CodexAppServerError('Codex app-server notification is malformed.')
-        if len(self.notifications) >= _MAX_EVENTS:
-            raise CodexAppServerError('Codex app-server emitted too many notifications.')
         item = params.get('item')
         if method == 'item/completed':
             thread_id = params.get('threadId')
@@ -381,8 +393,13 @@ class _Session:
             turn = params.get('turn')
             if type(turn) is dict:
                 self._check_turn_items(turn.get('items'))
-        if method == 'item/agentMessage/delta':
-            self._forward_agent_delta(params)
+        if method in _STREAM_DELTA_METHODS:
+            if method == 'item/agentMessage/delta':
+                self._forward_agent_delta(params)
+            return
+        if len(self.notifications) >= _MAX_EVENTS:
+            raise CodexAppServerError('Codex app-server emitted too many notifications.',
+                                      diagnostic_code='codex_output_limit')
         self.notifications.append((method, params))
 
     def _forward_agent_delta(self, params):
@@ -441,7 +458,8 @@ class _Session:
                 continue
             self.total_output += len(chunk)
             if self.total_output > _MAX_OUTPUT_BYTES:
-                raise CodexAppServerError('Codex app-server output exceeded the limit.')
+                raise CodexAppServerError('Codex app-server output exceeded the limit.',
+                                          diagnostic_code='codex_output_limit')
             if channel == 'stderr':
                 # Diagnostics are counted and discarded; they may contain account or path details.
                 self.stderr_bytes += len(chunk)
@@ -456,10 +474,21 @@ class _Session:
             if marker >= 0:
                 line = bytes(self.stdout[:marker])
                 del self.stdout[:marker + 1]
-                self.records += 1
-                if self.records > _MAX_RECORDS:
-                    raise CodexAppServerError('Codex app-server emitted too many records.')
-                return _decode_line(line)
+                record = _decode_line(line)
+                method = record.get('method')
+                # Per-token progress is independent of the number of control
+                # records. Both still count against the same wire byte limit.
+                if 'id' not in record and isinstance(method, str) and method in _STREAM_DELTA_METHODS:
+                    self.stream_deltas += 1
+                    if self.stream_deltas > _MAX_STREAM_DELTAS:
+                        raise CodexAppServerError('Codex app-server emitted too many stream deltas.',
+                                                  diagnostic_code='codex_output_limit')
+                else:
+                    self.records += 1
+                    if self.records > _MAX_RECORDS:
+                        raise CodexAppServerError('Codex app-server emitted too many records.',
+                                                  diagnostic_code='codex_output_limit')
+                return record
             self._read_available()
             if self.eof == {'stdout', 'stderr'}:
                 raise CodexAppServerError('Codex app-server closed its output before completing.')
@@ -582,7 +611,7 @@ class CodexAppServer:
         installation_root: str | os.PathLike = DEFAULT_INSTALLATION_ROOT,
         process_factory=None,
         environment_factory=None,
-        wall_seconds: float = _MAX_WALL_SECONDS,
+        wall_seconds: float = _DEFAULT_WALL_SECONDS,
     ):
         self.paths = paths
         self.installation = installation
@@ -591,7 +620,7 @@ class CodexAppServer:
         self.environment_factory = environment_factory or isolated_native_environment
         if (isinstance(wall_seconds, bool) or not isinstance(wall_seconds, (int, float))
                 or not math.isfinite(wall_seconds) or not 1 <= wall_seconds <= _MAX_WALL_SECONDS):
-            raise ValueError('Codex app-server wall time must be between 1 and 300 seconds.')
+            raise ValueError('Codex app-server wall time must be between 1 and 1800 seconds.')
         self.wall_seconds = float(wall_seconds)
 
     def _installation(self):
@@ -600,7 +629,7 @@ class CodexAppServer:
             provider = Provider(install.provider)
         except (ValueError, AttributeError) as exc:
             raise CodexAppServerError('A pinned Codex installation is required.') from exc
-        if provider is not Provider.CODEX or install.version != '0.159.3':
+        if provider is not Provider.CODEX or install.version != CODEX_CLI_VERSION:
             raise CodexAppServerError('The pinned Codex app-server version is unsupported.')
         try:
             install.revalidate()
@@ -829,7 +858,7 @@ class CodexAppServer:
         if type(thread) is not dict or not isinstance(thread.get('id'), str) or not thread.get('id'):
             raise CodexAppServerError('Codex app-server did not return a usable thread.')
         observation = CodexPolicyObservation(
-            cli_version='0.159.3',
+            cli_version=CODEX_CLI_VERSION,
             effective_config_verified=config_flags.effective_config_verified,
             memories_disabled=config_flags.memories_disabled,
             history_notes_disabled=config_flags.history_notes_disabled,
@@ -912,7 +941,8 @@ class CodexAppServer:
             session.active_turn_id = turn['id']
             completed = session.wait_for_turn(thread_id, turn['id'])
             if completed.get('status') != 'completed':
-                raise CodexAppServerError('Codex app-server turn did not complete successfully.')
+                raise CodexAppServerError('Codex app-server turn did not complete successfully.',
+                                          diagnostic_code='codex_incomplete')
             items_view = completed.get('itemsView')
             if items_view not in ('full', 'summary', 'notLoaded'):
                 raise CodexAppServerError('Codex app-server returned an unknown item view.')

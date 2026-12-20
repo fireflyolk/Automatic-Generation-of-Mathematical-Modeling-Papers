@@ -21,7 +21,8 @@ def _fake_flowchart_render(monkeypatch):
 
 
 def result_workflow(tmp_path, *, tables=None, figures=None, mapped=False,
-                    figure_evidence=None, required_figure_names=()):
+                    figure_evidence=None, required_figure_names=(),
+                    eligible_table_evidence_ids=None):
     engine, context, _, _ = draft_with_evidence_field(tmp_path, 'subsection')
     evidence = (
         SimpleNamespace(evidence_id='ev_table_a', kind='table', relative_path='a.csv'),
@@ -67,6 +68,8 @@ def result_workflow(tmp_path, *, tables=None, figures=None, mapped=False,
             set(standard.required_sections), evidence, {
                 'paper_contract': {
                     'required_figure_output_names': required_figure_names,
+                    **({'eligible_table_evidence_ids': eligible_table_evidence_ids}
+                       if eligible_table_evidence_ids is not None else {}),
                 },
             },
             {'custom_table'} if mapped else None,
@@ -100,6 +103,55 @@ def test_result_parent_headings_get_distinct_word_anchors_and_resume_without_req
     assert cached['batches']['results']['response']['tables'][0]['section_key'] == 'results'
     assert run() == combined
     assert len(calls) == 8
+
+
+def test_paper_batch_drops_wide_tables_and_keeps_their_csv_evidence(tmp_path):
+    tables = [
+        {'section_key': 'results_table_1', 'evidence_id': 'ev_table_a',
+         'caption': '宽数值明细'},
+        {'section_key': 'results_table_2', 'evidence_id': 'ev_table_b',
+         'caption': '核心指标'},
+    ]
+    engine, context, evidence, run, _, _, extras, _ = result_workflow(
+        tmp_path, tables=tables, eligible_table_evidence_ids=['ev_table_b'])
+    engine._result_bytes = lambda _context, item: (
+        PNG_DATA if item.kind == 'figure' else
+        (b','.join(f'field_{index}'.encode() for index in range(1, 8))
+         + b'\n' + b','.join(str(index).encode() for index in range(1, 8)) + b'\n'
+         if item.evidence_id == 'ev_table_a' else b'metric,value\nscore,0.95\n'))
+
+    combined = run()
+
+    assert [item['evidence_id'] for item in combined['tables']] == ['ev_table_b']
+    assert combined['_omitted_wide_table_evidence_ids'] == ('ev_table_a',)
+    assert 'ev_table_a' in extras[6]['paper_batch']['omitted_wide_table_evidence_ids']
+    assert 'ev_table_a' not in extras[6]['paper_batch']['eligible_table_evidence_ids']
+    assert any(item.evidence_id == 'ev_table_a' for item in evidence)
+
+
+def test_paper_draft_defensively_omits_a_wide_table_and_audits_the_reason(tmp_path):
+    tables = [
+        {'section_key': 'results_table_1', 'evidence_id': 'ev_table_a',
+         'caption': '宽数值明细'},
+        {'section_key': 'results_table_2', 'evidence_id': 'ev_table_b',
+         'caption': '核心指标'},
+    ]
+    engine, context, evidence, run, _, _, _, _ = result_workflow(
+        tmp_path, tables=tables)
+    engine._result_bytes = lambda _context, item: (
+        PNG_DATA if item.kind == 'figure' else
+        (b','.join(f'field_{index}'.encode() for index in range(1, 8))
+         + b'\n' + b','.join(str(index).encode() for index in range(1, 8)) + b'\n'
+         if item.evidence_id == 'ev_table_a' else
+         b'metric,value_1,value_2,value_3,value_4,value_5\nscore,0.95,0.92,0.91,0.93,0.94\n'))
+
+    combined = run()
+    combined['_omitted_wide_table_evidence_ids'] = ['ev_table_a']
+    draft = engine._paper_draft(context, combined, evidence)
+
+    assert [item.evidence_ids for item in draft.tables] == [('ev_table_b',)]
+    assert len(draft.tables[0].headers) == 6
+    assert any('宽数据表' in note and '运行产物' in note for note in draft.pending_reviews)
 
 
 def test_results_request_distinguishes_prose_keys_from_artifact_anchor_keys(tmp_path):

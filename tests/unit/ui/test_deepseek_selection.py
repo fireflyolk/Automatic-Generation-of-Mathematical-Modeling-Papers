@@ -34,7 +34,7 @@ class DeepSeekSelectionTests(unittest.TestCase):
             self.addCleanup(view.close)
             providers = [view.provider_combo.itemData(index)
                          for index in range(view.provider_combo.count())]
-            self.assertEqual(providers, [Provider.CODEX, Provider.DEEPSEEK])
+            self.assertEqual(providers, [Provider.CODEX, Provider.DEEPSEEK, Provider.AGY])
 
     def test_deepseek_defaults_to_missing_key_and_discloses_token_billing(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
@@ -109,7 +109,7 @@ class DeepSeekSelectionTests(unittest.TestCase):
             view = SettingsView(AppPaths(Path(temporary) / 'app-data'))
             self.addCleanup(view.close)
             status = ProviderStatus(
-                Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', False,
+                Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', False,
                 UnavailableReason.CAPABILITIES_UNVERIFIED,
                 'Codex 本地版本和登录状态已检查；尚未发送固定文本连接请求。',
                 AdapterCapabilities(tool_profile='unverified'), False,
@@ -118,7 +118,7 @@ class DeepSeekSelectionTests(unittest.TestCase):
             initial_status = view.selected_status
             view.set_codex_probe_status(status)
 
-            self.assertIn('0.159.3', view.connection_label.text())
+            self.assertIn('0.170.0', view.connection_label.text())
             self.assertIn('安装和本地登录状态已检查', view.connection_label.text())
             self.assertIn('尚未发送固定文本请求', view.connection_label.text())
             self.assertIs(view.selected_status, status)
@@ -134,7 +134,7 @@ class DeepSeekSelectionTests(unittest.TestCase):
             self.addCleanup(view.close)
             initial_status = view.selected_status
             legacy_ready_status = ProviderStatus(
-                Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', True, None,
+                Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', True, None,
                 'synthetic ready status',
                 AdapterCapabilities(True, True, True, 'provider_transport_only',
                                     'cli_native_only', 'text_only'), True,
@@ -147,7 +147,7 @@ class DeepSeekSelectionTests(unittest.TestCase):
             self.assertFalse(view.selected_status.available)
 
             verified_status = ProviderStatus(
-                Provider.CODEX, r'F:\codex\codex.exe', '0.159.3', True, None,
+                Provider.CODEX, r'F:\codex\codex.exe', '0.170.0', True, None,
                 'empty execution environment verified',
                 AdapterCapabilities(True, True, True, 'provider_transport_only',
                                     'cli_native_only', 'text_only_no_environment'), True,

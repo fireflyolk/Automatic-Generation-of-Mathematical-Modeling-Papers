@@ -52,7 +52,7 @@ class FakeTransport:
 
 def verified_observation():
     return CodexPolicyObservation(
-        cli_version='0.159.3', effective_config_verified=True,
+        cli_version='0.170.0', effective_config_verified=True,
         memories_disabled=True, history_notes_disabled=True,
         cloud_skills_disabled=True, skill_instructions_disabled=True,
         mcp_servers_empty=True, agent_message_board_disabled=True,
@@ -81,7 +81,7 @@ class CodexTextServiceTests(unittest.TestCase):
         auth_home.mkdir(parents=True)
         self.install = PinnedInstallation(
             Provider.CODEX, self.install_root, Path(sys.executable), auth_home,
-            '0.159.3', 'a' * 64,
+            '0.170.0', 'a' * 64,
         )
         self.locate = patch.object(PinnedInstallation, 'locate', return_value=self.install)
         self.locate.start()

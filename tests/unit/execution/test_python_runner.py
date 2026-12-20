@@ -62,6 +62,20 @@ class ComputationLimitsTests(unittest.TestCase):
 
 
 class PythonRunnerTests(unittest.TestCase):
+    def test_failure_summary_round_trips_safe_extended_and_legacy_fields(self):
+        execution = ExecutionFailureSummary('ValueError', 34, caller_line=62)
+        validation = ExecutionFailureSummary(
+            'OutputValidationError', None, None,
+            validation_issues=('缺少必需工件：40_results/calc-0001/metrics.csv',),
+        )
+        legacy_value = {'error_type': 'NameError', 'line': 233, 'name': 'R_ARE'}
+
+        self.assertEqual(execution, ExecutionFailureSummary.from_value(execution.to_dict()))
+        self.assertEqual(validation, ExecutionFailureSummary.from_value(validation.to_dict()))
+        self.assertEqual(ExecutionFailureSummary('NameError', 233, 'R_ARE'),
+                         ExecutionFailureSummary.from_value(legacy_value))
+        self.assertIn('40_results/calc-0001/metrics.csv', validation.display_text())
+
     def test_sanitized_failure_summary_is_saved_without_raw_stderr(self):
         _, _, _, layout = make_layout(self)
         failure = ExecutionFailureSummary('NameError', 233, 'R_ARE')

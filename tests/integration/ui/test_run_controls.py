@@ -15,13 +15,17 @@ from mathmodel_paper_studio.agents.preflight import (
     AdapterCapabilities, Provider, ProviderStatus, UnavailableReason,
 )
 from mathmodel_paper_studio.bootstrap.paths import AppPaths
+from mathmodel_paper_studio.execution.python_runner import RunArtifactLayout
 from mathmodel_paper_studio.paper.docx_qa import DocxQaReport
 from mathmodel_paper_studio.paper.template_inspector import inspect_template
 from mathmodel_paper_studio.paper.template_mapping import TemplateMapping
 from mathmodel_paper_studio.domain.models import (
     Project, Run, RunStatus, SourceFile, Stage, StageStatus,
 )
-from mathmodel_paper_studio.workflow.stages import PauseReason, StageResult, WORKFLOW_STAGES, WorkflowState
+from mathmodel_paper_studio.workflow.checkpoint import CheckpointStore
+from mathmodel_paper_studio.workflow.stages import (
+    ArtifactDigest, PauseReason, StageResult, WORKFLOW_STAGES, WorkflowState,
+)
 from mathmodel_paper_studio.ui.main_window import MainWindow
 from mathmodel_paper_studio.ui.run_panel import RunPanel
 from mathmodel_paper_studio.ui.run_review import RunReviewModel
@@ -46,6 +50,74 @@ class RunControlsIntegrationTests(unittest.TestCase):
         global APP
         ROOT.mkdir(parents=True, exist_ok=True)
         APP = QApplication.instance() or QApplication([])
+
+    def test_project_selection_restores_saved_completion_and_verified_word(self):
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        paths = AppPaths(Path(temp.name) / 'app')
+        pool = QThreadPool()
+        self.addCleanup(pool.waitForDone, 5000)
+        first = MainWindow(paths, thread_pool=pool)
+        self.addCleanup(first.close)
+        project = first.project_service.create('恢复已完成论文', '题目内容', [])
+        run = Run('saved-completed-run', project.project_id, Provider.DEEPSEEK,
+                  RunStatus.CREATED, '90_runs/saved-completed-run')
+        first.runs.add(run)
+        layout = RunArtifactLayout.create(paths, project, run)
+        store = CheckpointStore(layout, first.runs)
+        state = WorkflowState.initial(run).start()
+        store.persist(state, run)
+        paper = layout.root / '60_paper' / 'paper-v0002.docx'
+        paper.parent.mkdir()
+        write_fixture(paper)
+        content = paper.read_bytes()
+        for stage in WORKFLOW_STAGES:
+            artifacts = (
+                ArtifactDigest(
+                    layout.project_relative('60_paper/paper-v0002.docx'),
+                    hashlib.sha256(content).hexdigest(), 'paper-evidence', 'paper',
+                    stage, 0, state.generation + 1, len(content),
+                ),
+            ) if stage is Stage.PAPER_DRAFTING else ()
+            state = state.record(StageResult(stage, 0, StageStatus.COMPLETED), artifacts)
+            store.persist(state, first.runs.get(run.run_id))
+        newer = Run('newer-paused-run', project.project_id, Provider.CODEX,
+                    RunStatus.CREATED, '90_runs/newer-paused-run')
+        first.runs.add(newer)
+        newer_store = CheckpointStore(RunArtifactLayout.create(paths, project, newer), first.runs)
+        newer_state = WorkflowState.initial(newer).start()
+        newer_store.persist(newer_state, newer)
+        newer_store.persist(newer_state.record(StageResult(
+            Stage.PREFLIGHT, 0, StageStatus.PAUSED, pause_reason=PauseReason.PREFLIGHT_FAILED,
+        )), first.runs.get(newer.run_id))
+        first.close()
+
+        window = MainWindow(paths, thread_pool=pool)
+        self.addCleanup(window.close)
+        deadline = time.monotonic() + 20
+        while not window.run_panel.run_id and time.monotonic() < deadline:
+            APP.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(newer.run_id, window.run_panel.run_id,
+                         window.qa_summary.text() + window.data_summary.toPlainText())
+        self.assertIs(window.run_panel.current_status, RunStatus.PAUSED)
+        # Reopening the app restores checkpoint resume controls instead of locking out Resume.
+        self.assertTrue(window.run_panel.resume_button.isEnabled())
+
+        window.run_panel.completed_run_button.click()
+        deadline = time.monotonic() + 20
+        while not window.open_word_button.isEnabled() and time.monotonic() < deadline:
+            APP.processEvents()
+            time.sleep(0.01)
+
+        self.assertIs(window.run_panel.current_status, RunStatus.COMPLETED)
+        self.assertIn('9/9', window.run_panel.progress_label.text())
+        self.assertIn('DeepSeek', window.run_panel.current_agent_label.text())
+        self.assertTrue(window.open_word_button.isEnabled())
+        self.assertEqual(str(paper), window.open_word_button.property('paperPath'))
+        self.assertEqual(1, window.run_panel.run_timeline.artifact_list.count())
+        self.assertFalse(window.run_panel.resume_button.isEnabled())
+        self.assertFalse(window.run_panel.cancel_button.isEnabled())
 
     def test_blocked_review_opens_agent_settings_without_starting_the_old_run(self):
         temp = tempfile.TemporaryDirectory(dir=ROOT)

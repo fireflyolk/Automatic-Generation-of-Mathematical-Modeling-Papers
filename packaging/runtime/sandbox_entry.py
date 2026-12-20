@@ -37,15 +37,17 @@ def _failure_summary(stderr: bytes) -> dict | None:
             break
     if error_type not in _ERROR_TYPES:
         return None
-    line_number = None
-    for line in reversed(text.splitlines()):
+    line_numbers = []
+    for line in text.splitlines():
         match = _TRACEBACK_LINE.search(line)
         if match:
-            line_number = int(match.group(1))
-            break
-    if line_number is None:
+            line_numbers.append(int(match.group(1)))
+    if not line_numbers:
         return None
-    return {'error_type': error_type, 'line': line_number, 'name': name}
+    summary = {'error_type': error_type, 'line': line_numbers[-1], 'name': name}
+    if len(line_numbers) > 1:
+        summary['caller_line'] = line_numbers[-2]
+    return summary
 
 
 def _guest_result(exit_code: int, stderr: bytes, _stdout: bytes = b'') -> dict:

@@ -22,8 +22,7 @@ from mathmodel_paper_studio.execution.windows_sandbox import WindowsSandboxExecu
 
 F_WORKSPACE = Path(r"F:\MathModelPaperStudio")
 RUNTIME_DEFAULT = Path(
-    r"F:\MathModelPaperStudio\downloads\mathmodel-paper-studio-sandbox-20261018"
-    r"\computation-runtime-final"
+    r"F:\MathModelPaperStudio\runtime\computation-runtime"
 )
 
 
